@@ -103,7 +103,7 @@ function textCoverage(q, pts){ // share of text pixels that fall inside the quad
   return inside / n;
 }
 // is the strip just inside the outline as bright as the middle? (paper is uniform; a quad that includes desk is not)
-function bandSimilarity(q, gray, w, h){
+function bandSimilarity(q, gray, w, h, shadeOk){ // shadeOk: count paper in shade as paper (anything not clearly darker)
   const o = order(q), cx = o.reduce((p, c) => p + c.x, 0) / 4, cy = o.reduce((p, c) => p + c.y, 0) / 4;
   const sample = (k) => { // k: 1 = on the outline, 0 = centre
     let sum = 0, n = 0;
@@ -120,7 +120,7 @@ function bandSimilarity(q, gray, w, h){
   let vals = []; sample(0.6); if (!vals.length) return 0.5;
   const innerVals = vals.slice().sort((p, c) => p - c), ref = innerVals[Math.floor(innerVals.length * 0.7)]; // bright-ish paper level, ignoring ink
   vals = []; sample(0.96); if (!vals.length) return 0.5;
-  let ok = 0; for (const v of vals) if (Math.abs(v - ref) < 45) ok++;
+  let ok = 0; for (const v of vals) if (shadeOk ? v > ref * 0.62 : Math.abs(v - ref) < 45) ok++;
   return ok / vals.length;
 }
 function scoreQuad(q, w, h, edge, textPts, gray){
@@ -305,16 +305,46 @@ function detectMat(src, W, H){
     const L = (a, b) => ({ x1: a.x, y1: a.y, x2: b.x, y2: b.y });
     const borderLines = [L({x:0,y:0},{x:w-1,y:0}), L({x:w-1,y:0},{x:w-1,y:h-1}), L({x:w-1,y:h-1},{x:0,y:h-1}), L({x:0,y:h-1},{x:0,y:0})]; // top right bottom left, like the sides of an ordered quad
     let cur = order(best), curCov = textCoverage(cur, textPts), curBand = bandSimilarity(cur, grayArr, w, h);
+    // paper brightness inside the quad (bright-ish level, ignoring ink)
+    const paperRef = (() => { const cx = cur.reduce((p, c) => p + c.x, 0) / 4, cy = cur.reduce((p, c) => p + c.y, 0) / 4, v = [];
+      for (let i = 0; i < 4; i++) for (let t = 0.1; t < 1; t += 0.1) for (const k of [0.3, 0.55, 0.8]){ const x = Math.round(cx + (cur[i].x + (cur[(i+1)%4].x - cur[i].x) * t - cx) * k), y = Math.round(cy + (cur[i].y + (cur[(i+1)%4].y - cur[i].y) * t - cy) * k); if (x >= 0 && y >= 0 && x < w && y < h) v.push(grayArr[y * w + x]); }
+      v.sort((p, c) => p - c); return v.length ? v[Math.floor(v.length * 0.7)] : 200; })();
+    const paperFrac = (a, b) => { const n = Math.max(8, Math.ceil(dist(a, b) / 2)); let ok = 0, tot = 0; for (let k = 1; k < n; k++){ const t = k / n, x = Math.round(a.x + (b.x - a.x) * t), y = Math.round(a.y + (b.y - a.y) * t); if (x < 0 || y < 0 || x >= w || y >= h) continue; tot++; if (grayArr[y * w + x] > paperRef - 45) ok++; } return tot ? ok / tot : 0; };
+    const lerpP = (p, q, t) => ({ x: p.x + (q.x - p.x) * t, y: p.y + (q.y - p.y) * t });
     for (let pass = 0; pass < 2; pass++) for (let i = 0; i < 4; i++){
-      const a = cur[i], b = cur[(i+1)%4]; if (onBorder(a, b, w, h) || sideSup(a, b) >= 0.5) continue;
+      const a = cur[i], b = cur[(i+1)%4]; if (onBorder(a, b, w, h)) continue;
+      const sup = sideSup(a, b);
       const prev = L(cur[(i+3)%4], a), next = L(b, cur[(i+2)%4]);
       const na = intersect(prev, borderLines[i]), nb = intersect(next, borderLines[i]); if (!na || !nb) continue;
       const clampP = p => ({ x: Math.min(w - 1, Math.max(0, p.x)), y: Math.min(h - 1, Math.max(0, p.y)) });
-      const cand = cur.slice(); cand[i] = clampP(na); cand[(i+1)%4] = clampP(nb);
+      let ca = clampP(na), cb = clampP(nb);
+      let cand = cur.slice(); cand[i] = ca; cand[(i+1)%4] = cb;
       if (!isConvexQ(cand)) continue;
       const cov = textCoverage(cand, textPts), band = bandSimilarity(cand, grayArr, w, h);
-      if (root.__cvDebugRelax) root.__cvDebugRelax({ i, sup: sideSup(a, b), cov, curCov, band, curBand });
-      if (cov - curCov > 0.012 && band >= curBand - 0.02){ cur = cand; curCov = cov; curBand = band; }
+      let ok = false, why = '';
+      if (sup < 0.5){
+        // the strip just inside the new outline may be paper in shade (a folded-up part): not dark is enough when print clearly continues
+        const gain = cov - curCov, lit = bandSimilarity(cand, grayArr, w, h, true);
+        ok = gain > 0.012 && (band >= curBand - 0.02 - 1.5 * gain || (gain > 0.02 && lit >= 0.9)); why = 'weak';
+      }
+      else {
+        // The side sits on a real line, but print continues beyond it. If the paper's own side edges also continue past
+        // the line, the line is inside the paper (a fold, the frame of a table, a ruled header), not its edge.
+        const extLen = Math.max(dist(a, ca), dist(b, cb));
+        const sa = dist(a, ca) < 6 ? 1 : (onBorder(a, ca, w, h) ? -1 : sideSup(a, ca)), sb = dist(b, cb) < 6 ? 1 : (onBorder(b, cb, w, h) ? -1 : sideSup(b, cb));
+        // paper between the old side and the new one (sample the strip)
+        let pf = 0, pn = 0; for (const t of [0.25, 0.5, 0.75]){ pf += paperFrac(lerpP(a, ca, t), lerpP(b, cb, t)); pn++; } pf /= pn;
+        const known = [sa, sb].filter(v => v >= 0), strong = known.filter(v => v >= 0.45).length, weak = known.filter(v => v < 0.2).length;
+        ok = cov - curCov > 0.02 && pf > 0.6 && extLen > 4 && strong >= 1 && weak === 0;
+        why = 'inner'; if (root.__cvDebugRelax) root.__cvDebugRelax({ i, sup: +sup.toFixed(2), sa: +sa.toFixed(2), sb: +sb.toFixed(2), pf: +pf.toFixed(2), dcov: +(cov - curCov).toFixed(3) });
+      }
+      if (root.__cvDebugRelax) root.__cvDebugRelax({ i, why, ok, sup: +sup.toFixed(2), cov: +cov.toFixed(3), curCov: +curCov.toFixed(3), band, curBand });
+      if (!ok) continue;
+      // moved to the picture border: come back in until the side lies on paper (the paper may end just short of the border)
+      let bestT = 0;
+      for (let t = 0; t <= 0.9; t += 0.02){ const pa = lerpP(ca, a, t), pb = lerpP(cb, b, t); if (paperFrac(pa, pb) >= 0.85){ bestT = t; break; } bestT = t; }
+      if (bestT > 0 && bestT < 0.9){ const c2 = cur.slice(); c2[i] = lerpP(ca, a, bestT); c2[(i+1)%4] = lerpP(cb, b, bestT); if (textCoverage(c2, textPts) >= cov - 0.004){ cand = c2; } }
+      cur = cand; curCov = textCoverage(cur, textPts); curBand = bandSimilarity(cur, grayArr, w, h);
     }
     best = cur;
   }
@@ -514,6 +544,27 @@ function warp(img, quad, maxSide, noFix){
   const out = matToImageData(dst); del(src, dst); return out;
 }
 
+/* An open book or a folded double sheet in one photo: where is the middle? Returns the fraction of the outline's width
+ * (0.36–0.64) where the two pages meet: the column with the least print, preferring the dark valley of a book's spine. */
+function gutter(img, quad){
+  const q = order(quad), [W, H] = quadSize(q, 600), src = toMat(img), dst = warpWith(src, quadMatrix(q, W, H), W, H);
+  const gray = new cv.Mat(); cv.cvtColor(dst, gray, cv.COLOR_RGBA2GRAY);
+  const ink = new cv.Mat(); cv.adaptiveThreshold(gray, ink, 255, cv.ADAPTIVE_THRESH_MEAN_C, cv.THRESH_BINARY_INV, 25, 12);
+  const colInk = new Float32Array(W), colB = new Float32Array(W), gd = gray.data, idt = ink.data, y0 = Math.round(H * 0.08), y1 = Math.round(H * 0.92);
+  for (let y = y0; y < y1; y++) for (let x = 0; x < W; x++){ colB[x] += gd[y * W + x]; if (idt[y * W + x]) colInk[x]++; }
+  del(src, dst, gray, ink);
+  const smooth = (a, r) => { const o = new Float32Array(W); for (let x = 0; x < W; x++){ let s = 0, n = 0; for (let k = -r; k <= r; k++){ const X = x + k; if (X >= 0 && X < W){ s += a[X]; n++; } } o[x] = s / n; } return o; };
+  const rows = y1 - y0, inkS = smooth(colInk, Math.max(2, Math.round(W * 0.012))), b = smooth(colB, 2), wide = smooth(colB, Math.round(W * 0.08));
+  let maxInk = 1; for (let x = 0; x < W; x++) if (inkS[x] > maxInk) maxInk = inkS[x];
+  let best = 0.5, bestC = Infinity;
+  for (let x = Math.round(W * 0.36); x <= Math.round(W * 0.64); x++){
+    const dip = Math.max(0, (wide[x] - b[x]) / rows / 255) * 4;
+    const c = inkS[x] / maxInk - 0.6 * dip + 0.25 * Math.abs(x / W - 0.5);
+    if (c < bestC){ bestC = c; best = x / W; }
+  }
+  return best;
+}
+
 /* ---------- processing ---------- */
 function percentile(gray, p){ // gray: 8U1
   const hist = new cv.Mat(), mv = new cv.MatVector(); mv.push_back(gray);
@@ -556,6 +607,66 @@ function levels(m, lowP, highP, gamma){ // in-place contrast stretch on 8U (1 or
 function unsharp(m, amount, sigma){
   const b = new cv.Mat(); cv.GaussianBlur(m, b, new cv.Size(0, 0), sigma);
   cv.addWeighted(m, 1 + amount, b, -amount, 0, m); b.delete();
+}
+/* What lies outside the paper but inside the crop (desk, a pen, a hand, the sheet underneath in shade) shows up as dark
+ * blotches along the sides of the scan. Find thick non-paper regions that touch the picture border and return a mask of
+ * them (8U, full size), or null. Text and rules are thin, so they never qualify; paper in ordinary shade is not dark enough. */
+function outsideMask(rgb){
+  const W = rgb.cols, H = rgb.rows, f = Math.min(1, 640 / Math.max(W, H));
+  const w = Math.max(16, Math.round(W * f)), h = Math.max(16, Math.round(H * f));
+  const sm = new cv.Mat(); cv.resize(rgb, sm, new cv.Size(w, h), 0, 0, cv.INTER_AREA);
+  const ch = new cv.MatVector(); cv.split(sm, ch); const R = ch.get(0), G = ch.get(1), B = ch.get(2);
+  const mx = new cv.Mat(), mn = new cv.Mat(), chroma = new cv.Mat(), g = new cv.Mat();
+  cv.max(R, G, mx); cv.max(mx, B, mx); cv.min(R, G, mn); cv.min(mn, B, mn); cv.subtract(mx, mn, chroma); cv.cvtColor(sm, g, cv.COLOR_RGB2GRAY);
+  const ref = percentile(g, 0.7);
+  const non = new cv.Mat(), c2 = new cv.Mat();
+  cv.threshold(g, non, Math.round(ref * 0.5), 255, cv.THRESH_BINARY_INV); cv.threshold(chroma, c2, Math.min(64, percentile(chroma, 0.5) + 28), 255, cv.THRESH_BINARY); cv.bitwise_or(non, c2, non);   // clearly more coloured than the paper itself (wood, skin, a pen)
+  // thin slivers hugging a side (the desk showing along a slightly generous outline): blobs that stay within 3% of that side
+  const sliver = new cv.Mat.zeros(h, w, cv.CV_8U);
+  {
+    const l0 = new cv.Mat(), s0 = new cv.Mat(), c0 = new cv.Mat(), n0 = cv.connectedComponentsWithStats(non, l0, s0, c0, 8, cv.CV_32S), st0 = s0.data32S, ok = new Uint8Array(n0), bx = Math.max(3, Math.round(w * 0.03)), by = Math.max(3, Math.round(h * 0.03));
+    for (let i = 1; i < n0; i++){ const x = st0[i*5], y = st0[i*5+1], bw = st0[i*5+2], bh = st0[i*5+3]; if ((x <= 1 && x + bw <= bx) || (x + bw >= w - 1 && x >= w - bx) || (y <= 1 && y + bh <= by) || (y + bh >= h - 1 && y >= h - by)) ok[i] = 1; }
+    const ld0 = l0.data32S, sd = sliver.data; for (let i = 0; i < w * h; i++) if (ok[ld0[i]]) sd[i] = 255;
+    del(l0, s0, c0);
+  }
+  const ko = cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(9, 9)); cv.morphologyEx(non, non, cv.MORPH_OPEN, ko);
+  const labels = new cv.Mat(), stats = new cv.Mat(), cent = new cv.Mat();
+  const n = cv.connectedComponentsWithStats(non, labels, stats, cent, 8, cv.CV_32S), st = stats.data32S;
+  const keep = new Uint8Array(n); let area = 0;
+  for (let i = 1; i < n; i++){
+    const x = st[i*5], y = st[i*5+1], bw = st[i*5+2], bh = st[i*5+3];
+    if (x <= 1 || y <= 1 || x + bw >= w - 1 || y + bh >= h - 1){ keep[i] = 1; area += st[i*5+4]; }
+  }
+  let out = null; const slivers = cv.countNonZero(sliver);
+  if ((area > 0 || slivers > 0) && area < w * h * 0.3){
+    const m = new cv.Mat.zeros(h, w, cv.CV_8U), md = m.data, ld = labels.data32S;
+    for (let i = 0; i < w * h; i++) if (keep[ld[i]]) md[i] = 255;
+    const kd = cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(13, 13)); cv.dilate(m, m, kd); kd.delete();
+    const k5 = cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(5, 5)); cv.dilate(sliver, sliver, k5); k5.delete(); cv.bitwise_or(m, sliver, m);
+    out = new cv.Mat(); cv.resize(m, out, new cv.Size(W, H), 0, 0, cv.INTER_LINEAR); cv.threshold(out, out, 100, 255, cv.THRESH_BINARY); m.delete();
+  }
+  del(sm, R, G, B, mx, mn, chroma, g, non, c2, ko, labels, stats, cent, sliver); ch.delete();
+  return out;
+}
+/* After cleaning, whatever is still dark, touches the picture border and stays within 3% of that side is not content
+ * (a strip of desk or shadow along a generous outline, a sheet's cut edge): paint it white. m: 8U RGB or gray, in place. */
+function cleanEdges(m){
+  const W = m.cols, H = m.rows; let g = m;
+  if (m.channels() === 3){ g = new cv.Mat(); cv.cvtColor(m, g, cv.COLOR_RGB2GRAY); }
+  const dark = new cv.Mat(); cv.threshold(g, dark, 140, 255, cv.THRESH_BINARY_INV); if (g !== m) g.delete();
+  const labels = new cv.Mat(), stats = new cv.Mat(), cent = new cv.Mat(), n = cv.connectedComponentsWithStats(dark, labels, stats, cent, 8, cv.CV_32S), st = stats.data32S;
+  const bx = Math.max(4, Math.round(W * 0.03)), by = Math.max(4, Math.round(H * 0.03)), kill = new Uint8Array(n); let any = false;
+  for (let i = 1; i < n; i++){
+    const x = st[i*5], y = st[i*5+1], bw = st[i*5+2], bh = st[i*5+3];
+    if ((x <= 1 && x + bw <= bx) || (x + bw >= W - 1 && x >= W - bx) || (y <= 1 && y + bh <= by) || (y + bh >= H - 1 && y >= H - by)){ kill[i] = 1; any = true; }
+  }
+  if (any){
+    const mask = new cv.Mat.zeros(H, W, cv.CV_8U), md = mask.data, ld = labels.data32S;
+    for (let i = 0; i < W * H; i++) if (kill[ld[i]]) md[i] = 255;
+    const k = cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(5, 5)); cv.dilate(mask, mask, k); k.delete();
+    m.setTo(new cv.Scalar(255, 255, 255, 255), mask); mask.delete();
+  }
+  del(dark, labels, stats, cent);
 }
 function fillMask(m, mask, value){ m.setTo(new cv.Scalar(value, value, value, 255), mask); }
 
@@ -616,6 +727,7 @@ function process(img, opts){
   } else {
     if (masks.color) fillMask(norm, masks.color, 255);
     if (masks.pencil) fillMask(norm, masks.pencil, 255);
+    if (opts.cleanBorder !== false){ const om = outsideMask(rgb); if (om){ fillMask(norm, om, 255); om.delete(); } }
     if (filter === 'enhance'){
       out = norm.clone();
       levels(out, 0.004, 0.80, 1.15);
@@ -648,11 +760,12 @@ function process(img, opts){
       out = new cv.Mat(); cv.cvtColor(g, out, cv.COLOR_GRAY2RGB); g.delete();
     }
   }
+  if (filter !== 'original' && opts.cleanBorder !== false) cleanEdges(out);
   const rgba = new cv.Mat(); cv.cvtColor(out, rgba, cv.COLOR_RGB2RGBA);
   const r = matToImageData(rgba);
   del(rgb, bg, norm, out, rgba, masks.color, masks.pencil);
   return r;
 }
 
-root.CVPipe = { use, detect, warp, process, order };
+root.CVPipe = { use, detect, warp, process, order, gutter };
 })(typeof self !== 'undefined' ? self : this);

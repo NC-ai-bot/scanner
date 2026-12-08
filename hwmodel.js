@@ -2,6 +2,9 @@
 (function (root) {
 'use strict';
 const MODEL_W = 1000;   // the model was trained on pages ~1000 px wide
+const BASE_TH = -0.85;  // logit threshold at normal strength (p ≈ 0.3)
+/** strength 0–100 (50 = normal) → logit threshold: lower threshold erases more */
+function strengthTh(v){ return BASE_TH - ((v == null ? 50 : v) - 50) / 50 * 1.3; }
 let session = null, loading = null;
 
 function loadScript(src){ return new Promise((res, rej) => { const s = document.createElement('script'); s.src = src; s.onload = res; s.onerror = () => rej(new Error('load ' + src)); document.head.appendChild(s); }); }
@@ -27,6 +30,7 @@ async function load(onStatus){
  * take the whole blob (no half-erased letters left behind); if it marks only a sliver of a blob, leave the
  * blob alone (printed characters the model brushed against stay intact). */
 const PRINT_SURE = -2.5; // logit below this: the model is confident the ink is print (p < 0.08)
+const ORPHAN_MAX = -2.2; // a small blob beside erased ink goes too when its average logit is above this
 function completeStrokes(mask, rgba, w, h, logits){
   const n = w * h, ink = new Uint8Array(n);
   for (let i = 0; i < n; i++){
@@ -44,10 +48,10 @@ function completeStrokes(mask, rgba, w, h, logits){
     else if (up && left){ const a = find(up), b = find(left); lab[p] = a; if (a !== b) parent[b] = a; }
     else lab[p] = up || left;
   }
-  const size = new Int32Array(parent.length), hit = new Int32Array(parent.length);
+  const size = new Int32Array(parent.length), hit = new Int32Array(parent.length), lsum = new Float64Array(parent.length);
   const bx0 = new Int32Array(parent.length).fill(w), bx1 = new Int32Array(parent.length).fill(-1), by0 = new Int32Array(parent.length).fill(h), by1 = new Int32Array(parent.length).fill(-1);
   for (let i = 0; i < n; i++){
-    if (!ink[i]) continue; const r = find(lab[i]); lab[i] = r; size[r]++; if (mask[i]) hit[r]++;
+    if (!ink[i]) continue; const r = find(lab[i]); lab[i] = r; size[r]++; lsum[r] += logits[i]; if (mask[i]) hit[r]++;
     const x = i % w, y = (i / w) | 0; if (x < bx0[r]) bx0[r] = x; if (x > bx1[r]) bx1[r] = x; if (y < by0[r]) by0[r] = y; if (y > by1[r]) by1[r] = y;
   }
   // longest straight horizontal / vertical run of ink in each blob: axes, table rules and frames have them, pen strokes do not
@@ -116,7 +120,21 @@ function completeStrokes(mask, rgba, w, h, logits){
     if (mask[i] && ink[i] && C[i]){ mask[i] = 0; kept++; }
     if (ink[i] && !mask[i]) protect[i] = 1;                // growing the mask must not bite into ink that stays
   }
-  root.HWModel && (root.HWModel.lastStats = { w, h, before, added, cleared, kept, thick, comps: parent.length - 1 });
+  // Left-over bits: a pen stroke often breaks into pieces and the model only marks the big ones. A small blob that the
+  // model is not sure is print, lying right next to ink that is being erased, belongs to the same writing.
+  let orphans = 0;
+  {
+    const near = new Uint8Array(parent.length), RR = 4, OM = root.__hwOpt && root.__hwOpt.orphan != null ? root.__hwOpt.orphan : ORPHAN_MAX;
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++){
+      const p = y * w + x; if (!ink[p] || mask[p]) continue; const r = lab[p]; if (near[r] || size[r] > 140) continue;
+      search: for (let dy = -RR; dy <= RR; dy++){ const Y = y + dy; if (Y < 0 || Y >= h) continue; for (let dx = -RR; dx <= RR; dx++){ const X = x + dx; if (X < 0 || X >= w) continue; if (mask[Y * w + X]){ near[r] = 1; break search; } } }
+    }
+    for (let i = 0; i < n; i++){
+      if (!ink[i] || mask[i] || protect[i] === 2) continue; const r = lab[i];
+      if (near[r] && size[r] <= 140 && lsum[r] / size[r] > OM && hit[r] / size[r] < 0.75 && !solid(r)){ mask[i] = 1; protect[i] = 0; orphans++; }
+    }
+  }
+  root.HWModel && (root.HWModel.lastStats = { w, h, before, added, cleared, kept, thick, orphans, comps: parent.length - 1 });
   return protect;
 }
 
@@ -133,7 +151,7 @@ function downscale(img, w, h){
  * cleaned: optional {data,width,height} of the cleaned page, same size — used to decide where the ink is
  * returns a canvas of the same size: white where handwriting, transparent elsewhere
  */
-async function handwritingMask(img, onStatus, cleaned){
+async function handwritingMask(img, onStatus, cleaned, opt){
   const sess = await load(onStatus);
   onStatus && onStatus('AI 正在找手寫…');
   const W = img.width, H = img.height;
@@ -149,7 +167,8 @@ async function handwritingMask(img, onStatus, cleaned){
   const logits = out[Object.keys(out)[0]].data;
   // mask at model resolution → RGBA canvas (white where handwriting), slightly grown
   const mask = new Uint8Array(n);
-  for (let i = 0; i < n; i++) mask[i] = logits[i] > (O_.th === undefined ? -0.85 : O_.th) ? 1 : 0;   // p ≈ 0.3
+  const TH = opt && opt.th != null ? opt.th : (O_.th === undefined ? BASE_TH : O_.th);
+  for (let i = 0; i < n; i++) mask[i] = logits[i] > TH ? 1 : 0;
   const raw = root.__hwDebug ? mask.slice() : null;
   const protect = completeStrokes(mask, inkSrc, w, h, logits);
   const grown = new Uint8Array(n);
@@ -168,5 +187,5 @@ async function handwritingMask(img, onStatus, cleaned){
   mc.width = 0;
   return { canvas: full, fraction: count / n };
 }
-root.HWModel = { load, handwritingMask, get ready(){ return !!session; } };
+root.HWModel = { load, handwritingMask, strengthTh, _completeStrokes: completeStrokes, get ready(){ return !!session; } };
 })(window);

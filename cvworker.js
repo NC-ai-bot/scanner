@@ -15,6 +15,7 @@ self.onmessage = async e => {
     if (op === 'ping') res = true;
     else if (op === 'detect') res = CVPipe.detect(img);
     else if (op === 'warp'){ res = CVPipe.warp(img, quad, maxSide); transfer = [res.data.buffer]; }
+    else if (op === 'gutter') res = CVPipe.gutter(img, quad);
     else if (op === 'process'){ res = CVPipe.process(img, opts); transfer = [res.data.buffer]; }
     else if (op === 'scan'){ // warp + process in one go, returns both
       const w = CVPipe.warp(img, quad, maxSide); const p = CVPipe.process(w, opts);
