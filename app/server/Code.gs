@@ -118,7 +118,7 @@ const API = {
   ai(q, o) {
     const e = engines(), k = q.op, by = () => Utilities.base64Decode(q.b64);
     if (k === 'translate') return LanguageApp.translate(String(q.text).slice(0, 20000), '', q.to || 'en');
-    if (e.textin && TEXTIN[k]) { lock(() => { const n = used(o.u); if (n >= o.cap) throw err('cap', '這個月的 AI 次數（' + o.cap + '）用完了，請管理員調高'); props().setProperty('n:' + month() + ':' + o.u, String(n + 1)); }); return { by: 'textin', r: textin(k, by()) }; }
+    if (e.textin && TEXTIN[k] && !(e.google && /^(word|excel)pdf$/.test(k))) { lock(() => { const n = used(o.u); if (n >= o.cap) throw err('cap', '這個月的 AI 次數（' + o.cap + '）用完了，請管理員調高'); props().setProperty('n:' + month() + ':' + o.u, String(n + 1)); }); return { by: 'textin', r: textin(k, by()) }; }
     const m = q.mime || 'image/jpeg', g = { ocr: ['document', 'text'], word: ['document', 'docx'], pdfword: ['document', 'docx'], wordpdf: ['document', 'pdf'], excelpdf: ['spreadsheet', 'pdf'], pptpdf: ['presentation', 'pdf'] }[k];
     if (g) return { by: 'google', r: viaGoogle(blobOf(q.b64, m, 'tmp'), g[0], g[1]) };
     if (!TEXTIN[k]) throw err('unknown', '不支援的動作'); throw err('nokey', '這項功能要先設定 AI 引擎金鑰');
