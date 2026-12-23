@@ -1,0 +1,18 @@
+/* 標註：座標是頁面寬、高的比例，大小是頁寬的比例；畫在畫面和匯出用同一段程式 */
+import { img } from './core.js';
+const cache = new Map(), FF = '"PingFang TC","Noto Sans TC","Microsoft JhengHei",sans-serif';
+export async function prepMarks(ms){ for (const m of ms || []) if (m.k === 'img' && !cache.has(m.url)) try { cache.set(m.url, await img(m.url)); } catch (e) {} }
+export function box(m, W, H, x){ // half sizes in pixels around the centre
+  if (m.k === 'text'){ x.font = `${m.b ? 700 : 500} ${m.s * W}px ${FF}`; const l = m.t.split('\n'); return [Math.max(...l.map(t => x.measureText(t).width)) / 2 + m.s * W * 0.2, l.length * m.s * W * 0.65 + m.s * W * 0.1]; } if (m.k === 'img') return [m.w * W / 2, m.w * W * m.ar / 2]; return null; }
+function path(x, p, W, H){ x.beginPath(); if (p.length === 1){ x.moveTo(p[0][0] * W, p[0][1] * H); x.lineTo(p[0][0] * W + 0.01, p[0][1] * H); return; } x.moveTo(p[0][0] * W, p[0][1] * H); for (let i = 1; i < p.length - 1; i++) x.quadraticCurveTo(p[i][0] * W, p[i][1] * H, (p[i][0] + p[i + 1][0]) / 2 * W, (p[i][1] + p[i + 1][1]) / 2 * H); const l = p[p.length - 1]; x.lineTo(l[0] * W, l[1] * H); }
+export function drawMarks(x, ms, W, H){
+  for (const m of ms || []){ x.save(); x.lineCap = x.lineJoin = 'round'; x.strokeStyle = x.fillStyle = m.c || '#111'; x.lineWidth = Math.max(0.5, (m.w || 0) * W);
+    if (m.k === 'ink'){ if (m.hl){ x.globalCompositeOperation = 'multiply'; x.lineCap = 'butt'; } path(x, m.p, W, H); x.stroke(); }
+    else if (m.k === 'white'){ x.strokeStyle = '#fff'; path(x, m.p, W, H); x.stroke(); }
+    else if (m.k === 'rect'){ x.strokeRect(Math.min(m.x0, m.x1) * W, Math.min(m.y0, m.y1) * H, Math.abs(m.x1 - m.x0) * W, Math.abs(m.y1 - m.y0) * H); }
+    else if (m.k === 'arrow'){ const a = m.x0 * W, b = m.y0 * H, c = m.x1 * W, d = m.y1 * H, t = Math.atan2(d - b, c - a), L = Math.min(Math.hypot(c - a, d - b) * 0.4, x.lineWidth * 5 + 4); x.beginPath(); x.moveTo(a, b); x.lineTo(c, d); x.moveTo(c - L * Math.cos(t - 0.5), d - L * Math.sin(t - 0.5)); x.lineTo(c, d); x.lineTo(c - L * Math.cos(t + 0.5), d - L * Math.sin(t + 0.5)); x.stroke(); }
+    else if (m.k === 'mosaic'){ const X = Math.max(0, Math.min(m.x0, m.x1) * W), Y = Math.max(0, Math.min(m.y0, m.y1) * H), w = Math.min(W - X, Math.abs(m.x1 - m.x0) * W), h = Math.min(H - Y, Math.abs(m.y1 - m.y0) * H); if (w > 2 && h > 2){ const s = W / 45, c = document.createElement('canvas'); c.width = Math.max(1, Math.round(w / s)); c.height = Math.max(1, Math.round(h / s)); c.getContext('2d').drawImage(x.canvas, X, Y, w, h, 0, 0, c.width, c.height); x.imageSmoothingEnabled = false; x.drawImage(c, 0, 0, c.width, c.height, X, Y, w, h); } }
+    else { x.translate(m.x * W, m.y * H); x.rotate(m.r || 0); if (m.k === 'text'){ const f = m.s * W; x.font = `${m.b ? 700 : 500} ${f}px ${FF}`; x.textAlign = 'center'; x.textBaseline = 'middle'; m.t.split('\n').forEach((t, i, a) => x.fillText(t, 0, (i - (a.length - 1) / 2) * f * 1.3)); } else if (m.k === 'img'){ const i = cache.get(m.url); if (i){ if (!m.solid) x.globalCompositeOperation = 'multiply'; x.drawImage(i, -m.w * W / 2, -m.w * W * m.ar / 2, m.w * W, m.w * W * m.ar); } } }
+    x.restore(); } }
+/** page turned a quarter clockwise: marks turn with it. W,H = size before turning */
+export function turnMarks(ms, W, H){ const k = W / H, t = (x, y) => [1 - y, x]; return (ms || []).map(m => { const n = { ...m }; if (m.p) n.p = m.p.map(([x, y]) => t(x, y)); if (m.x0 !== undefined){ [n.x0, n.y0] = t(m.x0, m.y0); [n.x1, n.y1] = t(m.x1, m.y1); } if (m.x !== undefined){ [n.x, n.y] = t(m.x, m.y); n.r = (m.r || 0) + Math.PI / 2; } for (const q of ['w', 's']) if (m[q]) n[q] = m[q] * k; return n; }); }

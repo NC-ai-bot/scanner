@@ -1,0 +1,200 @@
+/* 影像引擎（Web Worker）：認紙張 → 拉正 → 增強 → 編碼。進出都是 Blob，畫面不會卡。 */
+importScripts('lib/opencv.js', 'cvtools.js', 'strokes.js', 'lib/ort.wasm.min.js');
+const MAXSIDE = 3000;
+let cv, T, paper = null, hw = null, gate = Promise.resolve();
+const ready = (async () => {
+  let m = self.cv; if (m && typeof m.then === 'function') m = await m; else if (m && m.ready) m = await m.ready;
+  if (!m.Mat) await new Promise(r => { m.onRuntimeInitialized = r; });
+  cv = m; T = CVPipe; T.use(cv);
+  ort.env.wasm.wasmPaths = new URL('lib/', self.location.href).href; ort.env.wasm.numThreads = 1;
+})();
+const b64 = async u => { const r = await fetch(u); if (!r.ok) throw new Error(u + ' ' + r.status); const s = atob((await r.json()).b64), a = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) a[i] = s.charCodeAt(i); return a; };
+const model = async u => ort.InferenceSession.create(await b64(u), { executionProviders: ['wasm'] });
+const loadPaper = () => paper || (paper = model('lib/paper.model.json').catch(e => { paper = null; throw e; }));
+const loadHw = () => hw || (hw = model('lib/hw.model.json').catch(e => { hw = null; throw e; }));
+const free = (...a) => { for (const m of a) if (m && m.delete) try { m.delete(); } catch (e) {} };
+const hyp = (a, b) => Math.hypot(a.x - b.x, a.y - b.y), clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+
+/* ---- blobs in and out ---- */
+async function decode(blob, max = MAXSIDE){
+  const bm = await createImageBitmap(blob, { imageOrientation: 'from-image' }), k = Math.min(1, max / Math.max(bm.width, bm.height));
+  const c = new OffscreenCanvas(Math.max(1, Math.round(bm.width * k)), Math.max(1, Math.round(bm.height * k))), x = c.getContext('2d', { willReadFrequently: true });
+  x.imageSmoothingQuality = 'high'; x.fillStyle = '#fff'; x.fillRect(0, 0, c.width, c.height); x.drawImage(bm, 0, 0, c.width, c.height); bm.close(); return x.getImageData(0, 0, c.width, c.height);
+}
+async function encode(img, q = 0.92, rot = 0, max = 0){
+  const c = new OffscreenCanvas(img.width, img.height); c.getContext('2d').putImageData(img instanceof ImageData ? img : new ImageData(img.data, img.width, img.height), 0, 0);
+  const k = max ? Math.min(1, max / Math.max(c.width, c.height)) : 1, w = Math.round(c.width * k), h = Math.round(c.height * k), sw = rot % 2;
+  if (!rot && k === 1) return c.convertToBlob({ type: 'image/jpeg', quality: q });
+  const o = new OffscreenCanvas(sw ? h : w, sw ? w : h), x = o.getContext('2d'); x.imageSmoothingQuality = 'high'; x.translate(o.width / 2, o.height / 2); x.rotate(rot * Math.PI / 2); x.drawImage(c, -w / 2, -h / 2, w, h);
+  return o.convertToBlob({ type: 'image/jpeg', quality: q });
+}
+
+/* ---- where is the paper? a small network marks it, then the four sides are fitted and snapped to the real edge ---- */
+const N = 256;
+async function paperMask(src){ // src RGBA mat → { p: probability of paper (0..1), N×N }
+  const sm = new cv.Mat(); cv.resize(src, sm, new cv.Size(N, N), 0, 0, cv.INTER_AREA);
+  const d = sm.data, n = N * N, x = new Float32Array(3 * n); for (let i = 0; i < n; i++){ x[i] = d[i * 4] / 255; x[n + i] = d[i * 4 + 1] / 255; x[2 * n + i] = d[i * 4 + 2] / 255; } sm.delete();
+  const s = await loadPaper(), out = await s.run({ input: new ort.Tensor('float32', x, [1, 3, N, N]) }), l = out[Object.keys(out)[0]].data, p = new Float32Array(n);
+  for (let i = 0; i < n; i++) p[i] = 1 / (1 + Math.exp(-l[i])); return p;
+}
+const meet = (a, b) => { const D = a.a * b.b - b.a * a.b; if (Math.abs(D) < 1e-6) return null; return { x: (b.b * a.c - a.b * b.c) / D, y: (a.a * b.c - b.a * a.c) / D }; }; // ax+by=c
+function fitLine(pts, wt){ // weighted least squares through points, a few rounds dropping outliers
+  let w = wt ? wt.slice() : pts.map(() => 1), L = null, res = 0;
+  for (let r = 0; r < 6; r++){
+    let s = 0, mx = 0, my = 0; pts.forEach((p, i) => { s += w[i]; mx += w[i] * p.x; my += w[i] * p.y; }); if (s < 1e-3) return L; mx /= s; my /= s;
+    let xx = 0, xy = 0, yy = 0; pts.forEach((p, i) => { const X = p.x - mx, Y = p.y - my; xx += w[i] * X * X; xy += w[i] * X * Y; yy += w[i] * Y * Y; });
+    const t = 0.5 * Math.atan2(2 * xy, xx - yy), a = -Math.sin(t), b = Math.cos(t); L = { a, b, c: a * mx + b * my };
+    const e = pts.map(p => Math.abs(a * p.x + b * p.y - L.c)), so = e.slice().sort((q, z) => q - z), sc = Math.max(0.35, so[so.length >> 1] * 2.2); res = so[so.length >> 1]; w = e.map((v, i) => (wt ? wt[i] : 1) / (1 + (v / sc) ** 4));
+  }
+  L.res = res; return L;
+}
+function maskQuad(p){ // N×N probabilities → quad in N units
+  const m = new cv.Mat(N, N, cv.CV_8U); for (let i = 0; i < N * N; i++) m.data[i] = p[i] > 0.5 ? 255 : 0;
+  const k = cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(5, 5)); cv.morphologyEx(m, m, cv.MORPH_OPEN, k); cv.morphologyEx(m, m, cv.MORPH_CLOSE, k);
+  const cs = new cv.MatVector(), hi = new cv.Mat(); cv.findContours(m, cs, hi, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_NONE);
+  let bi = -1, ba = 0; for (let i = 0; i < cs.size(); i++){ const c = cs.get(i), a = cv.contourArea(c); if (a > ba){ ba = a; bi = i; } c.delete(); }
+  let out = null;
+  if (bi >= 0 && ba > N * N * 0.03){
+    const c = cs.get(bi), hull = new cv.Mat(), ap = new cv.Mat(); cv.convexHull(c, hull);
+    const ha = cv.contourArea(hull), per = cv.arcLength(hull, true); let poly = null;
+    for (let e = 0.012; e < 0.12; e += 0.006){ cv.approxPolyDP(hull, ap, e * per, true); if (ap.rows <= 4 || e > 0.03 && ap.rows <= 5) break; }
+    poly = []; for (let i = 0; i < ap.rows; i++) poly.push({ x: ap.data32S[i * 2], y: ap.data32S[i * 2 + 1] });
+    const all = []; for (let i = 0; i < c.rows; i++) all.push({ x: c.data32S[i * 2], y: c.data32S[i * 2 + 1] });
+    const onB = q => q.x <= 1 || q.y <= 1 || q.x >= N - 2 || q.y >= N - 2;
+    if (poly.length >= 3){
+      let sides = poly.map((a, i) => { const b = poly[(i + 1) % poly.length]; return { a, b, len: hyp(a, b), border: onB(a) && onB(b) && (Math.abs(a.x - b.x) < 3 || Math.abs(a.y - b.y) < 3) }; });
+      while (sides.length > 4){ // a corner cut off by the picture border: drop the short border piece, its neighbours meet outside
+        let j = 0, best = Infinity; sides.forEach((s, i) => { const v = s.len * (s.border ? 0.6 : 1); if (v < best){ best = v; j = i; } }); sides.splice(j, 1);
+      }
+      if (sides.length === 4){
+        const L = sides.map(s => {
+          const dx = (s.b.x - s.a.x) / s.len, dy = (s.b.y - s.a.y) / s.len, near = all.filter(q => { const t = (q.x - s.a.x) * dx + (q.y - s.a.y) * dy; return t > s.len * 0.06 && t < s.len * 0.94 && Math.abs((q.x - s.a.x) * dy - (q.y - s.a.y) * dx) < 7 && (s.border || !onB(q)); });
+          const l = near.length > 8 ? fitLine(near) : fitLine([s.a, s.b]); l.border = s.border || near.length <= 8; return l; });
+        // never cut paper off: when a good piece of the marked area lies beyond a side, lean that side outwards until it is inside
+        const mx = all.reduce((t, v) => t + v.x, 0) / all.length, my = all.reduce((t, v) => t + v.y, 0) / all.length;
+        L.forEach((l, i) => { const s = sides[i]; if (s.border) return; const sg = l.a * mx + l.b * my > l.c ? -1 : 1, dx = (s.b.x - s.a.x) / s.len, dy = (s.b.y - s.a.y) / s.len, ps = all.filter(v => { const t = (v.x - s.a.x) * dx + (v.y - s.a.y) * dy; return t > s.len * 0.06 && t < s.len * 0.94 && Math.abs(l.a * v.x + l.b * v.y - l.c) < 34; }); let over = 0; for (const v of ps) over += Math.max(0, sg * (l.a * v.x + l.b * v.y - l.c) - 1); if (over < s.len * 2 || ps.length < 12) return;
+          let c = l; for (let r = 0; r < 25; r++){ let W = 0, X = 0, Y = 0; const w = ps.map(v => { const e = (c.a * mx + c.b * my > c.c ? -1 : 1) * (c.a * v.x + c.b * v.y - c.c); return e > -1.2 ? 1 : 0.02; }); ps.forEach((v, j) => { W += w[j]; X += w[j] * v.x; Y += w[j] * v.y; }); X /= W; Y /= W; let xx = 0, xy = 0, yy = 0; ps.forEach((v, j) => { const p = v.x - X, q = v.y - Y; xx += w[j] * p * p; xy += w[j] * p * q; yy += w[j] * q * q; }); const t = 0.5 * Math.atan2(2 * xy, xx - yy), A = -Math.sin(t), B = Math.cos(t); c = { a: A, b: B, c: A * X + B * Y }; }
+          if (Math.abs(c.a * l.a + c.b * l.b) > 0.98) L[i] = { ...c, res: 2, border: l.border }; });
+        const q = L.map((l, i) => meet(L[(i + 3) % 4], l));
+        if (q.every(v => v && v.x > -N * 0.35 && v.x < N * 1.35 && v.y > -N * 0.35 && v.y < N * 1.35)) out = { q, border: L.map(l => l.border), res: Math.max(...L.map(l => l.res || 0)), solid: ba / ha };
+      }
+      if (!out){ const r = cv.minAreaRect(c), v = cv.RotatedRect.points(r); out = { q: v.map(z => ({ x: z.x, y: z.y })), border: [0, 0, 0, 0], res: 9, solid: ba / ha }; }
+    }
+    free(c, hull, ap);
+  }
+  free(m, k, cs, hi); return out;
+}
+function convex(q){ let s = 0; for (let i = 0; i < 4; i++){ const a = q[i], b = q[(i + 1) % 4], c = q[(i + 2) % 4], z = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x); if (!z || s && Math.sign(z) !== s) return false; s = Math.sign(z); } return true; }
+function snap(src, q, border){ // move every side onto the strongest nearby light/dark step at higher resolution
+  const W = src.cols, H = src.rows, f = Math.min(1, 1100 / Math.max(W, H)), sm = new cv.Mat(), g = new cv.Mat(); cv.resize(src, sm, new cv.Size(Math.round(W * f), Math.round(H * f)), 0, 0, cv.INTER_AREA); cv.cvtColor(sm, g, cv.COLOR_RGBA2GRAY); cv.GaussianBlur(g, g, new cv.Size(3, 3), 0);
+  const w = g.cols, h = g.rows, d = g.data, at = (x, y) => { x = Math.round(x); y = Math.round(y); return x < 0 || y < 0 || x >= w || y >= h ? -1 : d[y * w + x]; }, Q = q.map(p => ({ x: p.x * f, y: p.y * f })), R = Math.max(w, h) * 0.013;
+  const cx = (Q[0].x + Q[1].x + Q[2].x + Q[3].x) / 4, cy = (Q[0].y + Q[1].y + Q[2].y + Q[3].y) / 4; let sup = [];
+  const L = Q.map((a, i) => {
+    const b = Q[(i + 1) % 4], len = hyp(a, b), dx = (b.x - a.x) / len, dy = (b.y - a.y) / len; let nx = -dy, ny = dx; if ((cx - a.x) * nx + (cy - a.y) * ny > 0){ nx = -nx; ny = -ny; } // n points outward
+    const base = { a: nx, b: ny, c: nx * a.x + ny * a.y }; if (border[i]){ sup.push(1); return base; }
+    const pts = [], wt = [], M = Math.max(24, Math.round(len / 7)); let hit = 0;
+    for (let k = 0; k < M; k++){
+      const t = len * (0.04 + 0.92 * k / (M - 1)), px = a.x + dx * t, py = a.y + dy * t; let bs = 0, bo = 0;
+      for (let o = -R; o <= R; o += 0.5){ const i1 = at(px + nx * (o - 2), py + ny * (o - 2)), i2 = at(px + nx * (o - 4), py + ny * (o - 4)), o1 = at(px + nx * (o + 2), py + ny * (o + 2)), o2 = at(px + nx * (o + 4), py + ny * (o + 4)); if (i1 < 0 || o1 < 0) continue;
+        const s = ((i1 + (i2 < 0 ? i1 : i2)) - (o1 + (o2 < 0 ? o1 : o2))) / 2, v = (s > 0 ? s : -s * 0.6) * (1 - 0.55 * Math.abs(o) / R); if (v > bs){ bs = v; bo = o; } }
+      if (bs > 5){ pts.push({ x: px + nx * bo, y: py + ny * bo }); wt.push(Math.min(bs, 40)); hit++; }
+    }
+    sup.push(hit / M); if (hit < M * 0.3) return base; const l = fitLine(pts, wt), turn = Math.abs(l.a * base.a + l.b * base.b); return turn < 0.9985 ? base : l;
+  });
+  free(sm, g); const r = L.map((l, i) => meet(L[(i + 3) % 4], l)); if (!r.every(Boolean) || !convex(r)) return { q, sup };
+  return { q: r.map(p => ({ x: p.x / f, y: p.y / f })), sup };
+}
+async function detect(img, quick){
+  const src = T.toMat(img), W = img.width, H = img.height; let r = null;
+  try {
+    const p = await paperMask(src), m = maskQuad(p);
+    if (m && convex(m.q)){
+      let q = m.q.map(v => ({ x: (v.x + 0.5) * W / N, y: (v.y + 0.5) * H / N })), sup = null; if (!quick) ({ q, sup } = snap(src, q, m.border));
+      let amb = 0; for (const v of p) if (v > 0.2 && v < 0.8) amb++; amb /= N * N;
+      const o = T.order(q); r = { quad: o, sure: m.solid > 0.965 && m.res < 1.6 && amb < 0.035 && (!sup || Math.min(...sup) > 0.45), border: m.border.filter(Boolean).length, amb, area: m.solid };
+    }
+  } finally { src.delete(); }
+  return r;
+}
+
+/* ---- straighten: four corners, then text lines and rules decide the last bit of tilt. Small photos are enlarged so strokes stay smooth ---- */
+function straighten(img, quad, o = {}){
+  const q = T.order(quad); let W = Math.max(hyp(q[0], q[1]), hyp(q[3], q[2])), H = Math.max(hyp(q[0], q[3]), hyp(q[1], q[2])); const long = Math.max(W, H);
+  let k = o.exact ? 1 : long < 2400 ? Math.min(2, 2400 / long) : Math.min(1, MAXSIDE / long); if (o.max) k = Math.min(k, o.max / long);
+  const asp = W / H; for (const a of [1 / 1.4142, 1.4142]) if (!o.exact && Math.abs(asp / a - 1) < 0.035){ if (a < 1) W = H * a; else H = W / a; }   // nearly A4 → exactly A4
+  W = Math.max(16, Math.round(W * k)); H = Math.max(16, Math.round(H * k));
+  const src = T.toMat(img); let m = T.quadMatrix(q, W, H);
+  if (!o.exact) try {
+    const s = Math.min(1, 720 / W), sw = Math.round(W * s), sh = Math.round(H * s), ms = T.mul3([s, 0, 0, 0, s, 0, 0, 0, 1], m), Ms = cv.matFromArray(3, 3, cv.CV_64F, ms), small = new cv.Mat();
+    cv.warpPerspective(src, small, Ms, new cv.Size(sw, sh), cv.INTER_AREA, cv.BORDER_REPLICATE); Ms.delete(); const f = T.contentCorrection(small); small.delete();
+    if (f) m = T.mul3([f.L / s, 0, f.cx / s, 0, f.L / s, f.cy / s, 0, 0, 1], T.mul3(f.C, T.mul3([1 / f.L, 0, -f.cx / f.L, 0, 1 / f.L, -f.cy / f.L, 0, 0, 1], ms)));
+  } catch (e) {}
+  const M = cv.matFromArray(3, 3, cv.CV_64F, m), d = new cv.Mat(); cv.warpPerspective(src, d, M, new cv.Size(W, H), k >= 1 ? cv.INTER_CUBIC : cv.INTER_AREA, cv.BORDER_REPLICATE);
+  const r = T.matToImageData(d); free(src, M, d); return r;
+}
+
+/* ---- looks ---- */
+function light(rgb){ // colour of the bare paper everywhere (illumination map)
+  const f = Math.max(1, Math.max(rgb.cols, rgb.rows) / 420), w = Math.max(8, Math.round(rgb.cols / f)), h = Math.max(8, Math.round(rgb.rows / f)), s = new cv.Mat(); cv.resize(rgb, s, new cv.Size(w, h), 0, 0, cv.INTER_AREA);
+  const k = cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(21, 21)); cv.dilate(s, s, cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(3, 3))); cv.morphologyEx(s, s, cv.MORPH_CLOSE, k); cv.medianBlur(s, s, 7);
+  const v = []; for (let i = 0; i < s.data.length; i += 3 * 7) v.push((s.data[i] + s.data[i + 1] + s.data[i + 2]) / 3); v.sort((a, b) => a - b); const fl = v[Math.floor(v.length * 0.85)] * 0.5; // large dark pictures are content, not shade
+  for (let i = 0; i < s.data.length; i += 3){ const l = (s.data[i] + s.data[i + 1] + s.data[i + 2]) / 3; if (l < fl){ const g = fl / Math.max(l, 1); for (let c = 0; c < 3; c++) s.data[i + c] = Math.min(255, s.data[i + c] * Math.min(g, 3)); } }
+  cv.GaussianBlur(s, s, new cv.Size(15, 15), 0); const o = new cv.Mat(); cv.resize(s, o, new cv.Size(rgb.cols, rgb.rows), 0, 0, cv.INTER_LINEAR); free(s, k); return o;
+}
+function render(img, filter = 'enhance', adj = {}, keepEdges){
+  const n = img.width * img.height, W = img.width, H = img.height, c = (adj.contrast || 0) / 100, b = (adj.bright || 0) / 100, det = (adj.detail || 0) / 100;
+  const src = T.toMat(img), rgb = new cv.Mat(); cv.cvtColor(src, rgb, cv.COLOR_RGBA2RGB); src.delete(); let out = rgb;
+  if (filter !== 'original'){
+    const bg = light(rgb), R = rgb.data, B = bg.data, nm = new cv.Mat(H, W, cv.CV_8UC3), M = nm.data; for (let i = 0; i < n * 3; i++){ const v = R[i] * 246 / (B[i] + 1); M[i] = v > 255 ? 255 : v; }
+    free(rgb, bg);
+    if (!keepEdges){ const s2 = new cv.Mat(); const om = (() => { try { return T.outsideMask(nm); } catch (e) { return null; } })(); if (om){ nm.setTo(new cv.Scalar(255, 255, 255, 255), om); om.delete(); } s2.delete(); }
+    if (filter !== 'shadow'){
+      const g = new cv.Mat(), bl = new cv.Mat(), sg = Math.max(0.9, W / 1400); cv.cvtColor(nm, g, cv.COLOR_RGB2GRAY); cv.GaussianBlur(g, bl, new cv.Size(0, 0), sg); const am = (filter === 'lighten' ? 0.4 : 0.9) + det * 0.9; cv.addWeighted(g, 1 + am, bl, -am, 0, g);
+      const f = Math.max(1, W / 500), s = new cv.Mat(), lb = new cv.Mat(); cv.resize(bl, s, new cv.Size(Math.round(W / f), Math.round(H / f)), 0, 0, cv.INTER_AREA); cv.erode(s, s, cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(17, 17))); cv.GaussianBlur(s, s, new cv.Size(17, 17), 0); cv.resize(s, lb, new cv.Size(W, H), 0, 0, cv.INTER_LINEAR);
+      const G = g.data, L = lb.data, P = nm.data, hi = 222 - c * 26 - b * 40, gm = { lighten: 0.85, enhance: 1.3, eco: 0.8, gray: 1.15, bw: 1, invert: 1.2 }[filter] * (1 + c * 0.4 - b * 0.45), depth = { lighten: 0.25, enhance: 0.72, eco: 0.3, gray: 0.6, bw: 0.75, invert: 0.72 }[filter];
+      const lut = new Uint8Array(1025); for (let i = 0; i <= 1024; i++){ let v = i / 1024; v = v * v * (3 - 2 * v) * 0.55 + v * 0.45; v = Math.pow(v, gm); if (filter === 'bw') v = clamp((v - 0.42) * 5 + 0.5, 0, 1); if (filter === 'eco') v = 0.36 + 0.64 * v; lut[i] = Math.round(v * 255); }
+      const mono = filter === 'bw' || filter === 'gray' || filter === 'eco' || filter === 'invert';
+      for (let i = 0, j = 0; i < n; i++, j += 3){
+        const lo = clamp((L[i] - 18) * depth, 8, 128); const wh = hi - 15 + clamp((236 - L[i]) / 90, 0, 1) * 17; let t = (G[i] - lo) / (wh - lo); t = t < 0 ? 0 : t > 1 ? 1 : t; const v = lut[(t * 1024) | 0];
+        if (mono){ P[j] = P[j + 1] = P[j + 2] = filter === 'invert' ? 255 - v : v; continue; }
+        const r0 = P[j], g0 = P[j + 1], b0 = P[j + 2], y = (r0 * 77 + g0 * 150 + b0 * 29) >> 8, ch = Math.max(r0, g0, b0) - Math.min(r0, g0, b0), sat = ch < 14 ? 0 : ch < 34 ? (ch - 14) / 20 * 1.35 : 1.35; // paper and black ink go neutral, real colour gets stronger
+        const base = sat ? Math.max(v, Math.min(y, v + 60) * 0.9) : v; for (let q = 0; q < 3; q++){ const z = base + (P[j + q] - y) * sat; P[j + q] = z < 0 ? 0 : z > 255 ? 255 : z; }
+      }
+      free(g, bl, s, lb);
+      if (filter === 'bw') despeckle(nm); if (!keepEdges && filter !== 'invert') T.cleanEdges(nm);
+    } else tone(nm, c, b, det);
+    out = nm;
+  } else if (c || b || det) tone(rgb, c, b, det);
+  const o = new cv.Mat(); cv.cvtColor(out, o, cv.COLOR_RGB2RGBA); const r = T.matToImageData(o); free(o, out); return r;
+}
+function tone(m, c, b, det){ if (det){ const s = new cv.Mat(); cv.GaussianBlur(m, s, new cv.Size(0, 0), 1.4); cv.addWeighted(m, 1 + det, s, -det, 0, m); s.delete(); } m.convertTo(m, -1, 1 + c * 0.7, b * 80 - c * 70); }
+function despeckle(m){
+  const g = new cv.Mat(); cv.cvtColor(m, g, cv.COLOR_RGB2GRAY); cv.threshold(g, g, 150, 255, cv.THRESH_BINARY_INV); const l = new cv.Mat(), s = new cv.Mat(), e = new cv.Mat(), n = cv.connectedComponentsWithStats(g, l, s, e, 8, cv.CV_32S), min = Math.max(4, (m.cols / 520) ** 2), kill = new Uint8Array(n);
+  for (let i = 1; i < n; i++) if (s.data32S[i * 5 + 4] < min) kill[i] = 1; const D = m.data, L = l.data32S; for (let i = 0; i < L.length; i++) if (kill[L[i]]) D[i * 3] = D[i * 3 + 1] = D[i * 3 + 2] = 255; free(g, l, s, e);
+}
+
+/* ---- handwriting removal without the cloud: weaker, for offline use ---- */
+async function eraseLocal(img){
+  const s = await loadHw(), W = img.width, H = img.height, k = Math.min(1.6, 1000 / Math.min(W, H)), w = Math.floor(W * k / 8) * 8, h = Math.floor(H * k / 8) * 8, src = T.toMat(img), sm = new cv.Mat(); cv.resize(src, sm, new cv.Size(w, h), 0, 0, k < 1 ? cv.INTER_AREA : cv.INTER_CUBIC);
+  const n = w * h, d = sm.data, x = new Float32Array(3 * n); for (let i = 0; i < n; i++){ x[i] = d[i * 4] / 255; x[n + i] = d[i * 4 + 1] / 255; x[2 * n + i] = d[i * 4 + 2] / 255; }
+  const out = await s.run({ input: new ort.Tensor('float32', x, [1, 3, h, w]) }), lg = out[Object.keys(out)[0]].data, clean = render(T.matToImageData(sm), 'enhance'), mask = new Uint8Array(n); for (let i = 0; i < n; i++) mask[i] = lg[i] > -0.85 ? 1 : 0; completeStrokes(mask, clean.data, w, h, lg);
+  const m = new cv.Mat(h, w, cv.CV_8U), M = new cv.Mat(); for (let i = 0; i < n; i++) m.data[i] = mask[i] ? 255 : 0; cv.dilate(m, m, cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(5, 5))); cv.resize(m, M, new cv.Size(W, H), 0, 0, cv.INTER_LINEAR);
+  const rgb = new cv.Mat(); cv.cvtColor(src, rgb, cv.COLOR_RGBA2RGB); const bg = light(rgb), S = src.data, B = bg.data; for (let i = 0; i < W * H; i++){ const a = M.data[i]; if (a > 20){ const t = Math.min(1, a / 140); for (let c = 0; c < 3; c++) S[i * 4 + c] += (B[i * 3 + c] - S[i * 4 + c]) * t; } }
+  const r = T.matToImageData(src); free(src, sm, m, M, rgb, bg); return r;
+}
+
+const OPS = {
+  ping: async () => { await loadPaper(); return true; },
+  track: async a => detect(a.img, true),
+  detect: async a => { const img = await decode(a.blob); return { w: img.width, h: img.height, det: await detect(img) }; },
+  gutter: async a => { const img = await decode(a.blob); return T.gutter(img, a.quad); },
+  /** photo + outline (or an already straight base picture) → finished page, base picture and thumbnail */
+  page: async a => {
+    let img = await decode(a.base || a.src); if (!a.base) img = straighten(img, a.quad, { exact: a.exact });
+    const base = a.needBase ? await encode(img, 0.93) : null, r = render(img, a.filter, a.adj, a.exact); return { base, out: await encode(r, 0.9, a.rot || 0), thumb: await encode(r, 0.8, a.rot || 0, 420), w: a.rot % 2 ? r.height : r.width, h: a.rot % 2 ? r.width : r.height };
+  },
+  flat: async a => encode(straighten(await decode(a.src), a.quad, { exact: a.exact, max: a.max }), a.q || 0.92),
+  looks: async a => { let img = await decode(a.base || a.src, a.base ? 700 : MAXSIDE); if (!a.base) img = straighten(img, a.quad, { max: 700, exact: a.exact }); const o = {}; for (const f of a.filters) o[f] = await encode(render(img, f, {}, a.exact), 0.8, a.rot || 0, 260); return o; },
+  erase: async a => { let img = a.base ? await decode(a.base) : straighten(await decode(a.src), a.quad); return encode(await eraseLocal(img), 0.93); },
+};
+self.onmessage = e => { const { id, op, args } = e.data; gate = gate.then(async () => { try { await ready; self.postMessage({ id, ok: 1, res: await OPS[op](args || {}) }); } catch (err){ let m = String(err && err.message || err); if (typeof err === 'number') try { m = cv.exceptionFromPtr(err).msg; } catch (z) {} self.postMessage({ id, err: m }); } }); };

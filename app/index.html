@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<title>隨手掃描</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,maximum-scale=1">
+<meta name="theme-color" content="#ffffff">
+<meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-status-bar-style" content="default"><meta name="apple-mobile-web-app-title" content="隨手掃描">
+<link rel="manifest" href="manifest.webmanifest"><link rel="apple-touch-icon" href="icons/apple-touch-icon.png"><link rel="icon" href="icons/icon-192.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="views"></div>
+<div id="sheet" hidden><div class="scrim"></div><div class="panel" role="dialog" aria-modal="true"></div></div>
+<div id="busy" hidden><div class="b"><i></i><p></p><button hidden>取消</button></div></div>
+<div id="toast" role="status" hidden></div>
+<input id="pick" type="file" hidden>
+<script src="lib/fflate.js"></script><script src="pdfwriter.js"></script>
+<script type="module" src="app.js"></script>
+</body>
+</html>
