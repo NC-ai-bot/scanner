@@ -96,8 +96,8 @@ if __name__ == '__main__':
         net.train()
         with torch.autocast('cpu', torch.bfloat16): lg = net(xb)
         lg = lg.float(); pen = ((yb == 1) | (yb == 4) | (yb == 5)).float(); pr = ((yb == 3) | (yb == 4)).float(); ok = (yb != 2).float(); ink = (yb >= 1).float() * ok
-        near = F.max_pool2d(pen[:, None], 13, 1, 6)[:, 0]; w = ok * (0.3 + 2.2 * ink); w1 = w * (1 + 1.5 * (yb == 5)) * torch.where(pen == 1, 1.0, 1.0 + 0.5 * pr)
-        l1 = (F.binary_cross_entropy_with_logits(lg[:, 0], pen, reduction='none') * w1).sum() / w1.sum(); l2 = (F.binary_cross_entropy_with_logits(lg[:, 1], pr, reduction='none') * w * (yb != 5) * (1 + 2.0 * (yb == 4) + 1.0 * pr * near)).sum() / w.sum()
+        near = F.max_pool2d(pen[:, None], 13, 1, 6)[:, 0]; w = ok * (0.3 + 2.2 * ink); w1 = w * (1 + 1.5 * (yb == 5) + 0.6 * (yb == 1)) * torch.where(pen == 1, 1.0, 1.0 + 0.5 * pr)
+        l1 = (F.binary_cross_entropy_with_logits(lg[:, 0], pen, reduction='none') * w1).sum() / w1.sum(); l2 = (F.binary_cross_entropy_with_logits(lg[:, 1], pr, reduction='none') * w * (yb != 5) * (1 + 1.5 * (yb == 4) + 0.4 * pr * near)).sum() / w.sum()
         pp = torch.sigmoid(lg[:, 0]) * ok; dice = 1 - (2 * (pp * pen * ok).sum() + 50) / (pp.sum() + (pen * ok).sum() + 50); loss = l1 + 0.7 * l2 + 0.3 * dice
         opt.zero_grad(); loss.backward(); torch.nn.utils.clip_grad_norm_(net.parameters(), 2.0); opt.step(); sched.step(); run = 0.98 * run + 0.02 * loss.item() if step else loss.item()
         with torch.no_grad():

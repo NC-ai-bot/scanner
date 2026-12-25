@@ -204,7 +204,7 @@ async function eraseLocal(img){ // two answers for every point: is there pen her
   const rgb = new cv.Mat(); cv.cvtColor(src, rgb, cv.COLOR_RGBA2RGB); const bg = light(rgb), S = src.data, B = bg.data; for (let i = 0; i < W * H; i++){ const a = M.data[i]; if (a > 20){ const t = Math.min(1, a / 140); for (let c = 0; c < 3; c++) S[i * 4 + c] += (B[i * 3 + c] - S[i * 4 + c]) * t; } }
   const r = T.matToImageData(src); free(src, m, M, rgb, bg); return r;
 }
-const TH = { pen: 0, grow: -1.6, print: 0, rim: 5 };
+const TH = { pen: -1, grow: -1.6, print: 0, rim: 5 };
 function eraseMask(lg, w, h){
   const n = w * h, pen = new Uint8Array(n), st = []; for (let i = 0; i < n; i++) if (lg[i] > TH.pen && lg[n + i] < TH.print){ pen[i] = 255; st.push(i); }
   while (st.length){ const p = st.pop(), x = p % w; for (const q of [x ? p - 1 : -1, x < w - 1 ? p + 1 : -1, p - w, p + w]) if (q >= 0 && q < n && !pen[q] && lg[q] > TH.grow && lg[n + q] < TH.print){ pen[q] = 255; st.push(q); } } // follow a stroke into its fainter parts

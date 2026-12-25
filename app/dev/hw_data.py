@@ -275,7 +275,7 @@ def synth_page(rng):
         if rng.random() < 0.3:          # "12.(   )" : a question number with an answer bracket, the way these exams are laid out
             head = f"{int(rng.integers(1, 30))}." + ('(    )' if rng.random() < 0.6 else ' ')
             a = text_mask(rng, head, path, size, idx)
-            if a is not None: put(a, x, y); slots.append((x + a.shape[1] * rng.uniform(0.35, 0.75), y + a.shape[0] * 0.5, 'ans')); slots.append((x + a.shape[1] * 0.22, y + a.shape[0] * 0.5, 'num')) if rng.random() < 0.4 else None; x += a.shape[1] + 4
+            if a is not None: put(a, x, y); slots.append((x + a.shape[1] * rng.uniform(0.35, 0.75), y + a.shape[0] * 0.5, 'ans')); slots.append((x + a.shape[1] * 0.22, y + a.shape[0] * 0.5, 'num')) if rng.random() < 0.75 else None; x += a.shape[1] + 4
         while x < W:
             rr = rng.random()
             if rr < 0.55: s = str(rng.choice(SENT)); st = int(rng.integers(0, max(1, len(s) - 6))); piece = s[st:st + int(rng.integers(4, 22))]
