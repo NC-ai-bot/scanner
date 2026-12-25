@@ -46,7 +46,7 @@ export const hasAI = () => !!C.t && !!C.engines.textin, online = () => !!C.t && 
 export async function ai(op, blob, o = {}){ return call('ai', { op, b64: blob ? await b64(blob) : '', mime: blob && blob.type, ...o }, C.url, 170000); }
 /** remove handwriting from a page: returns the clean base picture and which engine did it */
 export async function erase(p){
-  const src = await getBlob(p, 'src'), args = { src, quad: p.quad, exact: p.exact };
+  const src = await getBlob(p, 'src'), args = { src, quad: p.quad, exact: p.exact, up: p.up };
   if (hasAI() && online()) try { const r = await ai('erase', await engine('flat', { ...args, q: 0.93 })); if (C.me){ C.me.used++; } return { b: unb64(r.r.image, 'image/jpeg'), by: 'cloud' }; } catch (e){ toast(e.message + '，先用手機上的版本處理', 4000); await sleep(600); }
   return { b: await engine('erase', args), by: 'local' };
 }

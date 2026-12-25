@@ -1,5 +1,5 @@
 /* 影像引擎（Web Worker）：認紙張 → 拉正 → 增強 → 編碼。進出都是 Blob，畫面不會卡。 */
-importScripts('lib/opencv.js', 'cvtools.js', 'strokes.js', 'lib/ort.wasm.min.js');
+importScripts('lib/opencv.js', 'cvtools.js', 'flatten.js', 'lib/ort.wasm.min.js');
 const MAXSIDE = 3000;
 let cv, T, paper = null, hw = null, gate = Promise.resolve();
 const ready = (async () => {
@@ -12,6 +12,7 @@ const b64 = async u => { const r = await fetch(u); if (!r.ok) throw new Error(u 
 const model = async u => ort.InferenceSession.create(await b64(u), { executionProviders: ['wasm'] });
 const loadPaper = () => paper || (paper = model('lib/paper.model.json').catch(e => { paper = null; throw e; }));
 const loadHw = () => hw || (hw = model('lib/hw.model.json').catch(e => { hw = null; throw e; }));
+let up_; const loadUp = () => up_ || (up_ = model('lib/up.model.json').catch(e => { up_ = null; throw e; }));
 const free = (...a) => { for (const m of a) if (m && m.delete) try { m.delete(); } catch (e) {} };
 const hyp = (a, b) => Math.hypot(a.x - b.x, a.y - b.y), clamp = (v, a, b) => v < a ? a : v > b ? b : v;
 
@@ -118,20 +119,42 @@ async function detect(img, quick){
 }
 
 /* ---- straighten: four corners, then text lines and rules decide the last bit of tilt. Small photos are enlarged so strokes stay smooth ---- */
+let lastBend = null;
 function straighten(img, quad, o = {}){
-  const q = T.order(quad); let W = Math.max(hyp(q[0], q[1]), hyp(q[3], q[2])), H = Math.max(hyp(q[0], q[3]), hyp(q[1], q[2])); const long = Math.max(W, H);
+  let q = T.order(quad); for (let i = 0; i < (o.up || 0); i++) q = [q[3], q[0], q[1], q[2]]; // up: quarter turns clockwise that bring the text upright
+  let W = Math.max(hyp(q[0], q[1]), hyp(q[3], q[2])), H = Math.max(hyp(q[0], q[3]), hyp(q[1], q[2])); const long = Math.max(W, H);
   let k = o.exact ? 1 : long < 2400 ? Math.min(2, 2400 / long) : Math.min(1, MAXSIDE / long); if (o.max) k = Math.min(k, o.max / long);
   const asp = W / H; for (const a of [1 / 1.4142, 1.4142]) if (!o.exact && Math.abs(asp / a - 1) < 0.035){ if (a < 1) W = H * a; else H = W / a; }   // nearly A4 → exactly A4
   W = Math.max(16, Math.round(W * k)); H = Math.max(16, Math.round(H * k));
   const src = T.toMat(img); let m = T.quadMatrix(q, W, H);
-  if (!o.exact) try {
+  if (!o.exact && !o.raw) try {
     const s = Math.min(1, 720 / W), sw = Math.round(W * s), sh = Math.round(H * s), ms = T.mul3([s, 0, 0, 0, s, 0, 0, 0, 1], m), Ms = cv.matFromArray(3, 3, cv.CV_64F, ms), small = new cv.Mat();
     cv.warpPerspective(src, small, Ms, new cv.Size(sw, sh), cv.INTER_AREA, cv.BORDER_REPLICATE); Ms.delete(); const f = T.contentCorrection(small); small.delete();
     if (f) m = T.mul3([f.L / s, 0, f.cx / s, 0, f.L / s, f.cy / s, 0, 0, 1], T.mul3(f.C, T.mul3([1 / f.L, 0, -f.cx / f.L, 0, 1 / f.L, -f.cy / f.L, 0, 0, 1], ms)));
   } catch (e) {}
-  const M = cv.matFromArray(3, 3, cv.CV_64F, m), d = new cv.Mat(); cv.warpPerspective(src, d, M, new cv.Size(W, H), k >= 1 ? cv.INTER_CUBIC : cv.INTER_AREA, cv.BORDER_REPLICATE);
+  const M = cv.matFromArray(3, 3, cv.CV_64F, m), d = new cv.Mat(); let B = null;
+  if (!o.exact && o.flat !== false) try { // the page may still be curled: follow the lines of text and pull them straight
+    const s = 900 / W, sw = 900, sh = Math.round(H * s), Ms = cv.matFromArray(3, 3, cv.CV_64F, T.mul3([s, 0, 0, 0, s, 0, 0, 0, 1], m)), sm = new cv.Mat(); cv.warpPerspective(src, sm, Ms, new cv.Size(sw, sh), cv.INTER_AREA, cv.BORDER_REPLICATE); const f = Flatten.bend(cv, sm); free(Ms, sm); lastBend = f;
+    if (f && f.before > 0.9 && f.after < f.before * 0.62 && f.max > 2.5 && f.max < sh * 0.09) B = { c: f.c, s };
+  } catch (e) { console.warn('flatten', e); }
+  if (!B) cv.warpPerspective(src, d, M, new cv.Size(W, H), k >= 1 ? cv.INTER_CUBIC : cv.INTER_AREA, cv.BORDER_REPLICATE);
+  else { // one resampling only: page → bent page → photo
+    const iv = new cv.Mat(); cv.invert(M, iv, cv.DECOMP_LU); const [a, b, c, e, f, g, h, i, j] = iv.data64F, mx = new cv.Mat(H, W, cv.CV_32FC1), my = new cv.Mat(H, W, cv.CV_32FC1), X = mx.data32F, Y = my.data32F;
+    for (let y = 0, p = 0; y < H; y++){ const v = y / H * 2 - 1, r1 = Flatten.rowCoef(B.c, v), r2 = Flatten.rowCoef(B.c, v + 0.002), n = r1.length; for (let x = 0; x < W; x++, p++){ const u = x / W * 2 - 1; let D = 0, D2 = 0; for (let q = n - 1; q >= 0; q--){ D = (D + r1[q]) * u; D2 = (D2 + r2[q]) * u; } const sl = (D2 - D) / B.s / (0.002 * H / 2), yy = y + D / B.s / Math.max(0.5, 1 - sl), w = h * x + i * yy + j; X[p] = (a * x + b * yy + c) / w; Y[p] = (e * x + f * yy + g) / w; } }
+    cv.remap(src, d, mx, my, cv.INTER_CUBIC, cv.BORDER_REPLICATE); free(iv, mx, my); }
   const r = T.matToImageData(d); free(src, M, d); return r;
 }
+
+/* ---- which way is up? many small windows of text vote; only a clear result turns the page ---- */
+async function upright(img, quad){
+  const f = straighten(img, quad, { max: 1273, flat: false, raw: true }), m = T.toMat(f), k = 900 / Math.min(f.width, f.height), W = Math.round(f.width * k), H = Math.round(f.height * k), g = new cv.Mat(), s = new cv.Mat(); cv.cvtColor(m, g, cv.COLOR_RGBA2GRAY); cv.resize(g, s, new cv.Size(W, H), 0, 0, k < 1 ? cv.INTER_AREA : cv.INTER_LINEAR);
+  const P = 128, wins = [], d = s.data; for (let y = 8; y + P <= H - 8; y += 96) for (let x = 8; x + P <= W - 8; x += 96){ let mean = 0, e = 0; for (let j = 0; j < P; j += 2) for (let i = 0; i < P; i += 2) mean += d[(y + j) * W + x + i]; mean /= P * P / 4; for (let j = 0; j < P; j += 2) for (let i = 0; i < P; i += 2) if (d[(y + j) * W + x + i] < mean * 0.78) e++; wins.push({ x, y, mean, e: e / (P * P / 4) }); }
+  const use = wins.filter(w => w.e > 0.02 && w.e < 0.35).sort((a, b) => b.e - a.e).slice(0, 24); if (use.length < 5){ free(m, g, s); return 0; }
+  const X = new Float32Array(use.length * P * P); use.forEach((w, n) => { let sd = 0; for (let j = 0; j < P; j++) for (let i = 0; i < P; i++) sd += (d[(w.y + j) * W + w.x + i] - w.mean) ** 2; sd = Math.sqrt(sd / (P * P)) + 4; for (let j = 0, q = n * P * P; j < P; j++) for (let i = 0; i < P; i++, q++) X[q] = (d[(w.y + j) * W + w.x + i] - w.mean) / sd; }); free(m, g, s);
+  const o = await (await loadUp()).run({ input: new ort.Tensor('float32', X, [use.length, 1, P, P]) }), l = o[Object.keys(o)[0]].data, v = [0, 0, 0, 0]; for (let n = 0; n < use.length; n++){ const e = [0, 1, 2, 3].map(c => Math.exp(Math.min(12, l[n * 4 + c]))), t = e[0] + e[1] + e[2] + e[3]; e.forEach((q, c) => { v[c] += q / t / use.length; }); }
+  lastUp = v; const b = v.indexOf(Math.max(...v)); return v[b] > 0.72 ? b : 0;
+}
+let lastUp = null;
 
 /* ---- looks ---- */
 function light(rgb){ // colour of the bare paper everywhere (illumination map)
@@ -174,27 +197,43 @@ function despeckle(m){
 }
 
 /* ---- handwriting removal without the cloud: weaker, for offline use ---- */
-async function eraseLocal(img){
-  const s = await loadHw(), W = img.width, H = img.height, k = Math.min(1.6, 1000 / Math.min(W, H)), w = Math.floor(W * k / 8) * 8, h = Math.floor(H * k / 8) * 8, src = T.toMat(img), sm = new cv.Mat(); cv.resize(src, sm, new cv.Size(w, h), 0, 0, k < 1 ? cv.INTER_AREA : cv.INTER_CUBIC);
-  const n = w * h, d = sm.data, x = new Float32Array(3 * n); for (let i = 0; i < n; i++){ x[i] = d[i * 4] / 255; x[n + i] = d[i * 4 + 1] / 255; x[2 * n + i] = d[i * 4 + 2] / 255; }
-  const out = await s.run({ input: new ort.Tensor('float32', x, [1, 3, h, w]) }), lg = out[Object.keys(out)[0]].data, clean = render(T.matToImageData(sm), 'enhance'), mask = new Uint8Array(n); for (let i = 0; i < n; i++) mask[i] = lg[i] > -0.85 ? 1 : 0; completeStrokes(mask, clean.data, w, h, lg);
-  const m = new cv.Mat(h, w, cv.CV_8U), M = new cv.Mat(); for (let i = 0; i < n; i++) m.data[i] = mask[i] ? 255 : 0; cv.dilate(m, m, cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(5, 5))); cv.resize(m, M, new cv.Size(W, H), 0, 0, cv.INTER_LINEAR);
+async function eraseLocal(img){ // two answers for every point: is there pen here, is there print here
+  const s = await loadHw(), W = img.width, H = img.height, k = Math.min(1.6, 1000 / Math.min(W, H)), w = Math.max(64, Math.round(W * k / 32) * 32), h = Math.max(64, Math.round(H * k / 32) * 32), src = T.toMat(img), sm = new cv.Mat(); cv.resize(src, sm, new cv.Size(w, h), 0, 0, k < 1 ? cv.INTER_AREA : cv.INTER_CUBIC);
+  const n = w * h, d = sm.data, x = new Float32Array(3 * n); for (let i = 0; i < n; i++){ x[i] = d[i * 4] / 255; x[n + i] = d[i * 4 + 1] / 255; x[2 * n + i] = d[i * 4 + 2] / 255; } sm.delete();
+  const out = await s.run({ input: new ort.Tensor('float32', x, [1, 3, h, w]) }), lg = out[Object.keys(out)[0]].data, U = eraseMask(lg, w, h), m = new cv.Mat(h, w, cv.CV_8U), M = new cv.Mat(); m.data.set(U); cv.resize(m, M, new cv.Size(W, H), 0, 0, cv.INTER_LINEAR);
   const rgb = new cv.Mat(); cv.cvtColor(src, rgb, cv.COLOR_RGBA2RGB); const bg = light(rgb), S = src.data, B = bg.data; for (let i = 0; i < W * H; i++){ const a = M.data[i]; if (a > 20){ const t = Math.min(1, a / 140); for (let c = 0; c < 3; c++) S[i * 4 + c] += (B[i * 3 + c] - S[i * 4 + c]) * t; } }
-  const r = T.matToImageData(src); free(src, sm, m, M, rgb, bg); return r;
+  const r = T.matToImageData(src); free(src, m, M, rgb, bg); return r;
+}
+const TH = { pen: 0, grow: -1.6, print: 0, rim: 5 };
+function eraseMask(lg, w, h){
+  const n = w * h, pen = new Uint8Array(n), st = []; for (let i = 0; i < n; i++) if (lg[i] > TH.pen && lg[n + i] < TH.print){ pen[i] = 255; st.push(i); }
+  while (st.length){ const p = st.pop(), x = p % w; for (const q of [x ? p - 1 : -1, x < w - 1 ? p + 1 : -1, p - w, p + w]) if (q >= 0 && q < n && !pen[q] && lg[q] > TH.grow && lg[n + q] < TH.print){ pen[q] = 255; st.push(q); } } // follow a stroke into its fainter parts
+  const m = new cv.Mat(h, w, cv.CV_8U); m.data.set(pen); const l = new cv.Mat(), s = new cv.Mat(), c = new cv.Mat(), k = cv.connectedComponentsWithStats(m, l, s, c, 8, cv.CV_32S), keep = new Uint8Array(k), L = l.data32S, sum = new Float32Array(k); for (let i = 0; i < n; i++) sum[L[i]] += lg[i];
+  for (let i = 1; i < k; i++){ const a = s.data32S[i * 5 + 4]; keep[i] = a >= 4 ? 1 : 0; } for (let i = 0; i < n; i++) if (pen[i] && !keep[L[i]]) m.data[i] = 0;
+  cv.dilate(m, m, cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(TH.rim, TH.rim))); const r = m.data.slice(); for (let i = 0; i < n; i++) if (lg[n + i] > TH.print) r[i] = 0; free(m, l, s, c); return r; // the soft rim goes too, print never does
 }
 
 const OPS = {
+  /** touch-ups after handwriting removal: strokes painted 'e' become paper, strokes painted 'r' bring the original back */
+  fix: async a => {
+    const img = await decode(a.base), W = img.width, H = img.height, b = T.toMat(img), L = cv.Mat.zeros(H, W, cv.CV_8U); let f = null;
+    for (const s of a.strokes){ const p = cv.matFromArray(s.p.length, 1, cv.CV_32SC2, s.p.flatMap(([x, y]) => [Math.round(x * W), Math.round(y * H)])), v = new cv.MatVector(); v.push_back(p); cv.polylines(L, v, false, new cv.Scalar(s.m === 'r' ? 2 : 1), Math.max(1, Math.round(s.w * W)), cv.LINE_8); if (s.p.length === 1) cv.circle(L, new cv.Point(Math.round(s.p[0][0] * W), Math.round(s.p[0][1] * H)), Math.max(1, Math.round(s.w * W / 2)), new cv.Scalar(s.m === 'r' ? 2 : 1), -1); free(p, v); }
+    if (a.strokes.some(s => s.m === 'r')){ const o = T.toMat(straighten(await decode(a.src), a.quad, { exact: a.exact, up: a.up })); f = new cv.Mat(); cv.resize(o, f, new cv.Size(W, H), 0, 0, cv.INTER_LINEAR); o.delete(); }
+    const rgb = new cv.Mat(); cv.cvtColor(b, rgb, cv.COLOR_RGBA2RGB); const bg = light(rgb), D = b.data, B = bg.data, M = L.data, F = f && f.data; for (let i = 0; i < W * H; i++){ if (M[i] === 1) for (let c = 0; c < 3; c++) D[i * 4 + c] = B[i * 3 + c]; else if (M[i] === 2) for (let c = 0; c < 3; c++) D[i * 4 + c] = F[i * 4 + c]; }
+    const r = T.matToImageData(b); free(b, L, rgb, bg, f); return encode(r, 0.94); },
+  upvote: async a => { const img = await decode(a.blob); lastUp = null; const up = await upright(img, a.quad || (await detect(img)).quad); return { up, v: lastUp }; },
+  bend: async a => { lastBend = null; const im = straighten(await decode(a.src), a.quad, { flat: a.flat }), before = lastBend && { ...lastBend, c: 0 }; const m = T.toMat(im), s = new cv.Mat(); cv.resize(m, s, new cv.Size(900, Math.round(im.height * 900 / im.width)), 0, 0, cv.INTER_AREA); const f = Flatten.bend(cv, s); free(m, s); return { before, after: f && { ...f, c: 0 }, img: await encode(im, 0.9) }; },
   ping: async () => { await loadPaper(); return true; },
   track: async a => detect(a.img, true),
-  detect: async a => { const img = await decode(a.blob); return { w: img.width, h: img.height, det: await detect(img) }; },
+  detect: async a => { const img = await decode(a.blob), det = await detect(img); let up = 0; if (det && a.up !== false) try { up = await upright(img, det.quad); } catch (e) { console.warn('upright', e.message); } return { w: img.width, h: img.height, det, up }; },
   gutter: async a => { const img = await decode(a.blob); return T.gutter(img, a.quad); },
   /** photo + outline (or an already straight base picture) → finished page, base picture and thumbnail */
   page: async a => {
-    let img = await decode(a.base || a.src); if (!a.base) img = straighten(img, a.quad, { exact: a.exact });
+    let img = await decode(a.base || a.src); if (!a.base) img = straighten(img, a.quad, { exact: a.exact, up: a.up });
     const base = a.needBase ? await encode(img, 0.93) : null, r = render(img, a.filter, a.adj, a.exact); return { base, out: await encode(r, 0.9, a.rot || 0), thumb: await encode(r, 0.8, a.rot || 0, 420), w: a.rot % 2 ? r.height : r.width, h: a.rot % 2 ? r.width : r.height };
   },
-  flat: async a => encode(straighten(await decode(a.src), a.quad, { exact: a.exact, max: a.max }), a.q || 0.92),
-  looks: async a => { let img = await decode(a.base || a.src, a.base ? 700 : MAXSIDE); if (!a.base) img = straighten(img, a.quad, { max: 700, exact: a.exact }); const o = {}; for (const f of a.filters) o[f] = await encode(render(img, f, {}, a.exact), 0.8, a.rot || 0, 260); return o; },
-  erase: async a => { let img = a.base ? await decode(a.base) : straighten(await decode(a.src), a.quad); return encode(await eraseLocal(img), 0.93); },
+  flat: async a => encode(straighten(await decode(a.src), a.quad, { exact: a.exact, max: a.max, up: a.up }), a.q || 0.92),
+  looks: async a => { let img = await decode(a.base || a.src, a.base ? 700 : MAXSIDE); if (!a.base) img = straighten(img, a.quad, { max: 700, exact: a.exact, up: a.up }); const o = {}; for (const f of a.filters) o[f] = await encode(render(img, f, {}, a.exact), 0.8, a.rot || 0, 260); return o; },
+  erase: async a => { let img = a.base ? await decode(a.base) : straighten(await decode(a.src), a.quad, { up: a.up }); return encode(await eraseLocal(img), 0.93); },
 };
 self.onmessage = e => { const { id, op, args } = e.data; gate = gate.then(async () => { try { await ready; self.postMessage({ id, ok: 1, res: await OPS[op](args || {}) }); } catch (err){ let m = String(err && err.message || err); if (typeof err === 'number') try { m = cv.exceptionFromPtr(err).msg; } catch (z) {} self.postMessage({ id, err: m }); } }); };

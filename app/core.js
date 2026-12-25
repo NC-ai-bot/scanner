@@ -1,5 +1,5 @@
 /* 共用：小工具、圖示、資料庫、影像引擎、畫面堆疊、底部選單 */
-export const VER = '2.0';
+export const VER = '2.1';
 export const $ = (s, r = document) => r.querySelector(s), $$ = (s, r = document) => [...r.querySelectorAll(s)];
 export const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 export const sleep = ms => new Promise(r => setTimeout(r, ms)), clamp = (v, a, b) => Math.min(b, Math.max(a, v));
@@ -19,9 +19,11 @@ export const ic = (n, c = '') => `<svg class="ic ${c}" viewBox="0 0 24 24" aria-
 let dbp; const STORES = ['docs', 'pages', 'folders', 'sigs', 'blobs', 'kv'];
 const db = () => dbp || (dbp = new Promise((res, rej) => { const r = indexedDB.open('scan2', 1); r.onupgradeneeded = () => { for (const s of STORES) r.result.createObjectStore(s); r.transaction.objectStore('pages').createIndex('doc', 'doc'); }; r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); }));
 const rq = r => new Promise((a, b) => { r.onsuccess = () => a(r.result); r.onerror = () => b(r.error); });
+// pictures are kept as plain bytes: Safari can lose track of Blobs stored in its database, and refuses them in private tabs
+const pack = async v => v instanceof Blob ? { t: v.type, b: await v.arrayBuffer() } : v, unpack = v => v && v.b instanceof ArrayBuffer ? new Blob([v.b], { type: v.t }) : v;
 export const DB = {
-  get: async (s, k) => rq((await db()).transaction(s).objectStore(s).get(k)), all: async s => rq((await db()).transaction(s).objectStore(s).getAll()), keys: async s => rq((await db()).transaction(s).objectStore(s).getAllKeys()),
-  put: async (s, k, v) => { const t = (await db()).transaction(s, 'readwrite'); t.objectStore(s).put(v, k); return new Promise((a, b) => { t.oncomplete = a; t.onerror = t.onabort = () => { const f = t.error && t.error.name === 'QuotaExceededError'; toast(f ? '手機空間不足，沒有存起來' : '儲存失敗'); b(t.error); }; }); },
+  get: async (s, k) => { const v = await rq((await db()).transaction(s).objectStore(s).get(k)); return s === 'blobs' ? unpack(v) : v; }, all: async s => rq((await db()).transaction(s).objectStore(s).getAll()), keys: async s => rq((await db()).transaction(s).objectStore(s).getAllKeys()),
+  put: async (s, k, v) => { v = await pack(v); const t = (await db()).transaction(s, 'readwrite'); t.objectStore(s).put(v, k); return new Promise((a, b) => { t.oncomplete = a; t.onerror = t.onabort = () => { const f = t.error && t.error.name === 'QuotaExceededError'; toast(f ? '手機空間不足，沒有存起來' : '儲存失敗'); b(t.error || new Error('儲存失敗，請確認手機還有空間')); }; }); },
   del: async (s, k) => { const t = (await db()).transaction(s, 'readwrite'); t.objectStore(s).delete(k); return new Promise(a => { t.oncomplete = a; }); },
 };
 export const S = { docs: new Map(), pages: new Map(), folders: new Map(), sigs: new Map(), set: {} };
@@ -29,6 +31,9 @@ const hooks = new Set(); export const onChange = f => hooks.add(f); let ct; cons
 export async function boot(){
   for (const k of ['docs', 'pages', 'folders', 'sigs']) for (const r of await DB.all(k)) S[k].set(r.id, r);
   S.set = { filter: 'enhance', erase: false, auto: true, size: 'a4', orient: 'auto', margin: 0, quality: 'high', multi: false, sort: 'u', view: 'list', pdfCloud: false, wifi: false, ...(await DB.get('kv', 'set') || {}) };
+  // pages finished just before the app was closed are put back into their document; leftovers go
+  for (const p of S.pages.values()) if (p.dirty && !p.seq){ const d = S.docs.get(p.doc); if (d && d.order.includes(p.id)) continue; if (d && p.w){ d.order.push(p.id); await save('docs', d); } else await drop('pages', p.id); }
+  for (const d of S.docs.values()) if (d.dirty && !d.seq && !d.order.length) await drop('docs', d.id);
   try { navigator.storage && navigator.storage.persist && navigator.storage.persist(); } catch (e) {}
 }
 export const saveSet = o => { Object.assign(S.set, o); return DB.put('kv', 'set', S.set); };
@@ -48,7 +53,12 @@ export async function trashDoc(d, on = true){ d.trash = on ? Date.now() : 0; awa
 export async function killDoc(d){ for (const i of d.order) await drop('pages', i); await drop('docs', d.id); }
 
 /* ---- engine ---- */
-export function makeEngine(){ let w, n = 0; const wp = new Map(); const f = (op, args, transfer) => { if (!w){ w = new Worker('engine.js'); w.onmessage = e => { const p = wp.get(e.data.id); wp.delete(e.data.id); if (p) e.data.ok ? p[0](e.data.res) : p[1](new Error(e.data.err)); }; w.onerror = e => { const m = new Error('影像引擎無法啟動，請確認網路後重開'); console.error(e.message); wp.forEach(p => p[1](m)); wp.clear(); w = null; }; } return new Promise((a, b) => { wp.set(++n, [a, b]); w.postMessage({ id: n, op, args }, transfer || []); }); }; f.end = () => { if (w) w.terminate(); w = null; wp.clear(); }; return f; }
+const BROKEN = /abort|memory|unreachable|out of bounds|RuntimeError|引擎中斷/i;
+export function makeEngine(){ let w, n = 0; const wp = new Map();
+  const end = m => { if (w) w.terminate(); w = null; const l = [...wp.values()]; wp.clear(); if (m) l.forEach(p => p[1](m)); };
+  const post = (op, args) => { if (!w){ const me = w = new Worker('engine.js'); w.onmessage = e => { const p = wp.get(e.data.id); wp.delete(e.data.id); if (p) e.data.ok ? p[0](e.data.res) : p[1](new Error(e.data.err)); }; w.onerror = e => { if (w !== me) return; console.error('engine', e.message); end(new Error('引擎中斷')); }; } return new Promise((a, b) => { wp.set(++n, [a, b]); w.postMessage({ id: n, op, args }); }); };
+  const f = async (op, args) => { try { return await post(op, args); } catch (e){ if (!BROKEN.test(e.message)) throw e; end(new Error('引擎中斷')); try { return await post(op, args); } catch (x){ if (BROKEN.test(x.message)){ end(new Error('引擎中斷')); throw new Error('影像處理沒有成功，請關掉其他分頁再試一次'); } throw x; } } }; // a crashed engine is started afresh, once
+  f.end = () => end(); return f; }
 export const engine = makeEngine();
 
 /* ---- pictures on the main thread ---- */
@@ -81,7 +91,7 @@ export function sheet({ title, note, items = [], html = '', ok, grid, setup, rea
 export const ask = (title, val = '', o = {}) => sheet({ title, note: o.note, html: `<input class="in" value="${esc(val)}" placeholder="${esc(o.ph || '')}" type="${o.type || 'text'}" ${o.mode ? `inputmode="${o.mode}"` : ''} autocomplete="off">`, ok: o.ok || '儲存', read: (v, p) => ({ v: $('input', p).value.trim() }), setup: p => { const i = $('input', p); setTimeout(() => { i.focus(); i.select(); }, 50); i.onkeydown = e => { if (e.key === 'Enter' && !e.isComposing){ e.preventDefault(); $('[data-ok]', p).click(); } }; } }).then(r => r ? r.v : null);
 export const sure = (title, note, t) => sheet({ title, note: esc(note), items: [{ t, v: 1, c: 'bad' }, { t: '取消', v: 0 }] }).then(v => v === 1);
 let tt; export function toast(m, ms = 2600){ const t = $('#toast'); t.textContent = m; t.hidden = false; clearTimeout(tt); tt = setTimeout(() => { t.hidden = true; }, ms); }
-let depth = 0; export async function busy(text, fn, cancel){ const b = $('#busy'), set = t => { $('p', b).textContent = t; }; depth++; set(text); b.hidden = false; const c = $('button', b), ctl = { stop: false }; c.hidden = !cancel; c.onclick = () => { ctl.stop = true; set('正在取消…'); }; await sleep(20); try { return await fn(set, ctl); } catch (e){ console.error(e); toast(e.message || '出了點問題', 4500); return undefined; } finally { if (--depth <= 0){ depth = 0; b.hidden = true; } } }
+let depth = 0; export async function busy(text, fn, cancel){ const b = $('#busy'), set = t => { $('p', b).textContent = t; }; depth++; set(text); b.hidden = false; const c = $('button', b), ctl = { stop: false }; c.hidden = !cancel; c.onclick = () => { ctl.stop = true; set('正在取消…'); }; await sleep(20); try { return await fn(set, ctl); } catch (e){ console.error(e); toast(e && e.message || '出了點問題', 4500); return undefined; } finally { if (--depth <= 0){ depth = 0; b.hidden = true; } } }
 export const pick = (accept, multiple = true, capture) => new Promise(r => { const i = $('#pick'); i.value = ''; i.accept = accept; i.multiple = multiple; if (capture) i.setAttribute('capture', 'environment'); else i.removeAttribute('capture'); i.onchange = () => r([...i.files]); i.oncancel = () => r([]); i.click(); });
 export async function give(files){ files = [].concat(files); const can = navigator.canShare && navigator.canShare({ files }); if (can && /iP|Android/.test(navigator.userAgent)){ const v = await sheet({ title: files.length > 1 ? `${files.length} 個檔案準備好了` : files[0].name, note: size(files.reduce((a, f) => a + f.size, 0)), items: [{ i: 'share', t: '分享到其他 App 或存到檔案', v: 1 }, { i: 'files', t: '下載到這台裝置', v: 2 }] }); if (!v) return false; if (v === 1){ try { await navigator.share({ files }); } catch (e){ if (e.name !== 'AbortError') toast('這個 App 不接受這種檔案，請改用下載'); } return true; } }
   for (const f of files){ const u = URL.createObjectURL(f), a = document.createElement('a'); a.href = u; a.download = f.name; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(u), 6e4); if (files.length > 1) await sleep(300); } toast(files.length > 1 ? `已下載 ${files.length} 個檔案` : '已下載'); return true; }
