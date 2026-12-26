@@ -6,7 +6,7 @@ def _pages():
     if data._pages is None:
         data._pages = []
         for n in data.TRAIN:
-            im = cv2.imread(f'pages/{n}.png'); lab = cv2.imread(f'lab3/{n}.png', 0); ink = cv2.imread(f'lab/{n}_ink.png', 0) > 0; data._pages.append((im, lab, (ink & ((lab == 0) | (lab == 3))).astype(np.uint8)))
+            im = cv2.imread(f'pages/{n}.png'); lab = cv2.imread(f'lab4/{n}.png', 0); ink = cv2.imread(f'lab/{n}_ink.png', 0) > 0; data._pages.append((im, lab, (ink & ((lab == 0) | (lab == 3))).astype(np.uint8)))
     return data._pages
 data.pages = _pages
 def cb(i, o, k=3): return nn.Sequential(nn.Conv2d(i, o, k, padding=k // 2, bias=False), nn.BatchNorm2d(o), nn.ReLU(inplace=True))

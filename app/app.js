@@ -73,7 +73,9 @@ let ask4 = null; addEventListener('beforeinstallprompt', e => { e.preventDefault
   if (h.get('j')){ history.replaceState(null, '', location.pathname); if (!C.t) login(urlOf(h.get('j')), 'register'); }
   for (const d of [...S.docs.values()]) if (d.trash && Date.now() - d.trash > 30 * 864e5) await killDoc(d);
   if ('launchQueue' in window) window.launchQueue.setConsumer(() => {});
-  if ('serviceWorker' in navigator && isSecureContext) navigator.serviceWorker.register('sw.js').catch(() => {});
+  if ('serviceWorker' in navigator && isSecureContext) { const first = !navigator.serviceWorker.controller; navigator.serviceWorker.register('sw.js').catch(() => {}); // once the worker is in charge the page may use more cores; that needs one reload, done only while nothing is open
+    let touched = false; for (const e of ['pointerdown', 'keydown', 'input']) addEventListener(e, () => { touched = true; }, { once: true, capture: true });
+    const again = () => { if (touched) return; let n = 1; try { n = +sessionStorage.iso || 0; sessionStorage.iso = n + 1; } catch (e) {} if (!self.crossOriginIsolated && n < 1 && top() === root && $('#busy').hidden && !S.set.applock) location.reload(); }; if (!self.crossOriginIsolated){ if (first) navigator.serviceWorker.addEventListener('controllerchange', () => setTimeout(again, 300), { once: true }); else again(); } }
 })();
 addEventListener('unhandledrejection', e => { console.error(e.reason); if (e.reason && e.reason.message && !/history|abort/i.test(e.reason.message)) toast(e.reason.message, 4000); });
 window.__app = { S, C, land, tool };

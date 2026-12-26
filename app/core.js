@@ -1,5 +1,5 @@
 /* 共用：小工具、圖示、資料庫、影像引擎、畫面堆疊、底部選單 */
-export const VER = '2.1.1';
+export const VER = '2.2';
 export const $ = (s, r = document) => r.querySelector(s), $$ = (s, r = document) => [...r.querySelectorAll(s)];
 export const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 export const sleep = ms => new Promise(r => setTimeout(r, ms)), clamp = (v, a, b) => Math.min(b, Math.max(a, v));
@@ -39,7 +39,7 @@ export async function boot(){
 export const saveSet = o => { Object.assign(S.set, o); return DB.put('kv', 'set', S.set); };
 /** store a record; it becomes newer than every copy elsewhere and waits for the next sync */
 export async function save(kind, r, quiet){ if (!quiet){ r.u = Date.now(); r.dirty = 1; } S[kind].set(r.id, r); await DB.put(kind, r.id, r); changed(); return r; }
-export async function drop(kind, id, local){ const r = S[kind].get(id); S[kind].delete(id); await DB.del(kind, id); if (!local){ const g = await DB.get('kv', 'gone') || []; g.push({ id, k: kind, u: Date.now(), del: 1 }); await DB.put('kv', 'gone', g); } if (kind === 'pages') for (const b of ['src', 'base', 'out', 'th', 'ocr']) await DB.del('blobs', id + ':' + b); changed(); return r; }
+export async function drop(kind, id, local){ const r = S[kind].get(id); S[kind].delete(id); await DB.del(kind, id); if (!local){ const g = await DB.get('kv', 'gone') || []; g.push({ id, k: kind, u: Date.now(), del: 1 }); await DB.put('kv', 'gone', g); } if (kind === 'pages') for (const b of ['src', 'base', 'out', 'th', 'ocr', 'ink']) await DB.del('blobs', id + ':' + b); changed(); return r; }
 export const live = () => [...S.docs.values()].filter(d => !d.trash), pagesOf = d => d.order.map(i => S.pages.get(i)).filter(Boolean);
 export async function newDoc(o = {}){ const d = { id: uid(), name: autoName(), folder: '', tags: [], created: Date.now(), order: [], text: '', ...o }; await save('docs', d); return d; }
 export async function setBlob(p, k, b){ if (b) await DB.put('blobs', p.id + ':' + k, b); else await DB.del('blobs', p.id + ':' + k); p.bd = [...new Set([...(p.bd || []), k])]; if (!b && p.f) delete p.f[k]; urls.forEach((u, key) => { if (key.startsWith(p.id + ':' + k)){ URL.revokeObjectURL(u); urls.delete(key); } }); }

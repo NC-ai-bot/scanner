@@ -5,7 +5,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 S = 256
 ROOT = os.path.dirname(os.path.abspath(__file__))
-TRAIN = ['n01', 'n02', 'n03', 'n05', 'n06', 'n07', 'n08', 'n10']
+TRAIN = __import__('os').environ.get('PAGES', 'n01 n02 n03 n05 n06 n07 n08 n10').split()
 VAL = ['n04', 'n11']
 NOTO = '/usr/share/fonts/opentype/noto/'
 PRINT_FONTS = [(NOTO + 'NotoSerifCJK-Regular.ttc', 2), (NOTO + 'NotoSerifCJK-Bold.ttc', 2), (NOTO + 'NotoSansCJK-Regular.ttc', 3),
